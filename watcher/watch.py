@@ -278,9 +278,16 @@ def main():
         cfg['urls'] = [{'name': 'стенд ' + u.split('//')[-1].split('/')[0], 'url': u} for u in [x.strip() for x in (s.get('ui_urls') or '').split(',') if x.strip()]]
         if not cfg['urls']:
             cfg['collectors'] = [x for x in cfg['collectors'] if x != 'urls']
+        acc = {r['check']: r['status'] for r in (c.load_state('access_check.json', []) or []) if r.get('group') == 'k8s'}
+        dropped = []
+        if acc.get('exec в поды') not in (None, 'OK') and 'jcode_ops' in cfg['collectors']:
+            cfg['collectors'] = [x for x in cfg['collectors'] if x != 'jcode_ops']; dropped.append('jcode_ops (нет права exec)')
+        if acc.get('метрики подов') not in (None, 'OK') and 'top' in cfg['collectors']:
+            cfg['collectors'] = [x for x in cfg['collectors'] if x != 'top']; dropped.append('top (нет метрик подов)')
         if s.get('watch_interval_minutes'):
             cfg['window_minutes'] = int(s['watch_interval_minutes'])
-        json.dump(cfg, open(a.config, 'w', encoding='utf-8'), ensure_ascii=False, indent=2); print('создан %s: %s; адресов стендов: %d' % (a.config, cfg['title'], len(cfg['urls']))); sys.exit(0)
+        json.dump(cfg, open(a.config, 'w', encoding='utf-8'), ensure_ascii=False, indent=2); print('создан %s: %s; адресов стендов: %d' % (a.config, cfg['title'], len(cfg['urls'])))
+        print('Сборщики: %s.%s' % (', '.join(cfg['collectors']), (' Не включены по проверке доступов: %s — скажи это оператору.' % ', '.join(dropped)) if dropped else '')); sys.exit(0)
     cfg = json.load(open(a.config, encoding='utf-8'))
     if a.test_notify:
         r, detail = notify('%s: сторож инстанса подключён, это тестовое сообщение.' % cfg.get('title', 'Стенд Gina'))
@@ -345,7 +352,7 @@ def main():
         body = '%s, %s UTC\n%s' % (cfg.get('title', 'Стенд Gina'), now.strftime('%d.%m %H:%M'), '\n'.join(m['text'] for m in ready))
         sent, detail = notify(body)
         if sent is False:
-            delivery = 'НЕ доставлено (%s) — повторю при следующем запуске' % detail; run.failed.append('уведомление не доставлено: %s' % detail)
+            delivery = 'НЕ доставлено (%s) — повторю при следующем запуске' % detail
         else:
             text = body; outbox = [m for m in outbox if m not in ready]
             delivery = 'доставлено в канал тревог' if sent else 'канал тревог не задан — сообщения только в этом файле'

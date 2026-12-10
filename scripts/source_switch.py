@@ -164,11 +164,11 @@ def cmd_inventory(_):
     plan = planned(); res = split(now, plan)
     dis = set(res['skills']['disabled'])
     refs, unread = references(gi, dis) if dis else ([], [])
-    print('Инстанс сейчас: режим %s, репозиторий %s, ветка %s.' % (cfg.get('mode'), cfg.get('project'), cfg.get('branch')))
+    print('Инстанс сейчас читает: репозиторий %s, ветка %s.' % (cfg.get('project'), cfg.get('branch')))
     print('Что включено в каталоге инстанса и что с этим станет после переключения на ветку POC (по плану наката; ничего не изменено):')
     lines = print_split(res, now, refs, unread,
                         'Правила ролей (исполнитель, планировщик, диспетчер, завершение) будут заменены правилами пакета — у тех ролей, чьи элементы влиты.\n'
-                        'Спроси оператора про каждую строку из «БУДУТ ВЫКЛЮЧЕНЫ»: нужна ли она. Нужна — перенеси в ветку POC как есть:\n'
+                        'Спроси оператора про каждую строку из «БУДУТ ВЫКЛЮЧЕНЫ»: нужна ли она. По строкам с «ИМ ПОЛЬЗУЕТСЯ» нужен отдельный прямой ответ. Нужна — перенеси в ветку POC как есть:\n'
                         '  python3 scripts/mr_rollout.py keep skill|agent <имя> --confirmed-by "<ответ оператора>"')
     c.save_state('instance_inventory.json', {'ts': c.now(), 'source': {k: cfg.get(k) for k in ('mode', 'project', 'branch')}, 'now': now, 'planned': plan, 'split': res, 'references': refs})
     path = os.path.join(c.STATE, 'instance-inventory.md')
@@ -178,7 +178,7 @@ def cmd_inventory(_):
 
 def cmd_show(_):
     cfg, st = current(c.Gina()); s = c.settings()
-    print('Инстанс читает: режим %s, репозиторий %s, ветка %s' % (cfg.get('mode'), cfg.get('project'), cfg.get('branch')))
+    print('Инстанс читает: репозиторий %s, ветка %s' % (cfg.get('project'), cfg.get('branch')))
     print('Состояние: %s, применён коммит %s, синхронизация %s, ошибка: %s' % (st.get('state'), (st.get('sha') or '')[:8], st.get('synced_at'), st.get('error')))
     print('Ветка POC: %s@%s — %s' % (s.get('methodology_project'), s.get('poc_branch'), 'инстанс УЖЕ читает её' if is_live() else 'инстанс её пока НЕ читает'))
     sw = c.load_state('switch.json')
@@ -272,6 +272,13 @@ def cmd_switch(a):
     gi = c.Gina(); cfg, st0 = current(gi); t = target(cfg)
     if is_live():
         print('инстанс уже читает ветку POC — переключение не требуется'); return
+    import mr_rollout as r
+    absent = ['%s (%s)' % (i['id'], i['slug']) for i in r.ALL_ITEMS if i.get('core') and r.state()['items'].get(i['id'], {}).get('state') not in ('merged', 'already')]
+    if absent and not (a.without_core or '').strip():
+        sys.exit('Не влиты базовые элементы: %s. Переключение без них оставит методологию неполной (правила роли, которой нет в ветке, ядро оставляет прежними).\n'
+                 'Назови это оператору. Если он всё равно решает переключать — повтори с --without-core "<его ответ на это предупреждение>".' % ', '.join(absent))
+    if absent:
+        c.note_decision(4, 'переключение без базовых элементов %s: %s' % (', '.join(absent), a.without_core))
     c.save_state('source_before.json', {'ts': c.now(), 'config': cfg, 'status': {k: st0.get(k) for k in ('state', 'sha')}})
     st, r = put(gi, t)
     if c.personal_token_refusal(st, r):
@@ -307,6 +314,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(); sub = ap.add_subparsers(dest='cmd', required=True)
     sub.add_parser('show'); sub.add_parser('preview'); sub.add_parser('inventory')
     for n in ('switch', 'rollback'):
-        sub.add_parser(n).add_argument('--confirmed-by', default='')
+        sp = sub.add_parser(n); sp.add_argument('--confirmed-by', default='')
+        if n == 'switch': sp.add_argument('--without-core', default='')
     a = ap.parse_args()
     {'show': cmd_show, 'inventory': cmd_inventory, 'preview': cmd_preview, 'switch': cmd_switch, 'rollback': cmd_rollback}[a.cmd](a)

@@ -14,8 +14,9 @@
   python3 scripts/adapter_setup.py types [--all]             — какие системы умеет подключать этот инстанс (только чтение)
   python3 scripts/adapter_setup.py describe <тип>            — поля настройки и вид секрета для типа (только чтение)
   python3 scripts/adapter_setup.py secret-file <тип> <имя>   — создать пустой файл секрета <каталог секретов>/adapters/<имя>.env
-  python3 scripts/adapter_setup.py secret-put <тип> <имя> [<слот>]   — записать в этот файл ключ, который оператор прислал в чат:
-                                   значение передаётся через стандартный ввод, файл при этом не читается и не печатается
+  python3 scripts/adapter_setup.py secret-put <тип> <имя> [<слот>] --from-file <путь>   — записать в файл секрета ключ, который оператор
+                                   прислал в чат: ключ сначала кладётся инструментом записи файлов во временный файл (не в команду),
+                                   команда переносит его, удаляет временный файл и ничего не печатает
   python3 scripts/adapter_setup.py connect <тип> --name "…" --base-url https://… --secret-file <имя> [--alias a]
                                    [--set поле=значение]… [--description "…"] [--dry-run] --confirmed-by "<ответ оператора>"
   python3 scripts/adapter_setup.py check [--id <id> | --name "…"]   — проверить подключения запросом во внешнюю систему
@@ -229,7 +230,11 @@ def cmd_note(a):
     """Памятка тому, кто заведёт подключение руками в интерфейсе Gina."""
     t = type_or_exit(load_types(), a.type); same = live_instances(t['key'])
     print('ПАМЯТКА АДМИНИСТРАТОРУ ИНСТАНСА GINA (передай оператору текстом; секретов в ней нет)')
-    print('Нужно завести подключение к внешней системе, чтобы агенты ходили в неё через Gina и не видели ключей.')
+    outbound = 'http.proxy' in (t.get('capabilities') or []) or t['key'].endswith('-outbound')
+    chat = any(str(x).startswith('chat.') for x in t.get('capabilities') or [])
+    print('Нужно завести подключение к внешней системе, чтобы агенты ходили в неё через Gina и не видели ключей.' if outbound else
+          ('Нужно подключить к инстансу канал общения: через него люди пишут агентам просьбы и получают ответы. Без канала дать агентам работу нечем.' if chat else
+           'Нужно подключить к инстансу входящий источник событий. Какие события и по какому правилу принимать, решает оператор.'))
     print('  Тип подключения:   %s («%s»)' % (t['key'], t.get('display_name')))
     print('  Адрес системы:     %s' % (a.base_url or '<адрес назовёт оператор>'))
     print('  Имя подключения:   любое понятное, например «%s»' % (t.get('display_name') or t['key']).replace(' Outbound', ' API'))
@@ -242,11 +247,38 @@ def cmd_note(a):
         print('  Настройки привязки: %s — их значения решает оператор.' % ', '.join(t['binding_schema']))
     print('  Состояние:         включено (active), с привязкой для агентов.')
     print('Когда готово — скажите агенту мастера: он выполнит adapter_setup.py list и check и увидит подключение.')
-    print('Готовый навык агентов в пакете для этого типа: %s.' % BASE_SKILL.get(t['key'], 'нет — агенты получат только адрес и общее описание'))
+    if outbound:
+        print('Готовый навык агентов в пакете для этого типа: %s.' % BASE_SKILL.get(t['key'], 'нет — агенты получат только адрес и общее описание'))
+    elif chat:
+        print('После подключения скажите агенту мастера название канала: он проверит готовность (adapter_setup.py readiness) и обновит сведения о проекте.')
+
+
+NO_CONNECT = ('Ядро этого инстанса создание подключений не поддерживает (маршрута нет): ключ не нужен, файл ключа не создаю, согласие не спрашивай. '
+              'Подключения здесь заводятся в интерфейсе Gina. Памятка для ручной настройки: python3 scripts/adapter_setup.py note <тип>')
+
+
+def connect_supported():
+    """Умеет ли ядро создавать подключения одним запросом: пустой запрос ничего не создаёт и отклоняется проверкой (400), а 404 значит «маршрута нет».
+    (True | False | None — проверить не удалось)"""
+    try:
+        st, d = c.core_call([{'method': 'POST', 'path': '/api/adapters/connect', 'body': {}}])[0]
+    except RuntimeError:
+        return None
+    return False if st == 404 else (None if st in (401, 403) or st == 0 else True)
+
+
+def support_line():
+    s = connect_supported()
+    return {True: 'Создание подключений мастером на этом инстансе: поддерживается.',
+            False: 'Создание подключений мастером на этом инстансе НЕ ПОДДЕРЖИВАЕТСЯ ядром (маршрута нет). Скажи это оператору до того, как просить ключ: '
+                   'подключения заводятся в интерфейсе Gina, мастер даёт памятку (note).',
+            None: 'Создание подключений мастером: НЕ ВОЗМОЖНО или не проверено — нет права exec в под ядра либо ядро не принимает вызов. '
+                  'Не проси у оператора ключ: подключения заводятся в интерфейсе Gina, мастер даёт памятку (note).'}[s], s
 
 
 def cmd_types(a):
     types = load_types()
+    print(support_line()[0])
     print('Типы подключений этого инстанса. «одним запросом» — мастер может создать; «в интерфейсе» — нужна настройка привязки, мастер не создаёт.')
     for key in sorted(types, key=lambda k: (PURPOSE.get(k, 'я'), k)):
         t = types[key]
@@ -270,7 +302,9 @@ def cmd_describe(a):
     print('%s — %s' % (t['key'], t.get('display_name')))
     print('Описание из ядра: %s' % t.get('description'))
     print('Назначение: %s. Готовый навык агентов в пакете: %s.' % (PURPOSE.get(t['key'], 'прочее'), BASE_SKILL.get(t['key'], 'нет')))
-    print('Создаётся мастером: %s' % ('да, одним запросом' if one_call(t) else 'НЕТ — привязке нужны настройки (%s); настраивается в интерфейсе Gina' % ', '.join(t['binding_schema'])))
+    line, ok_ = support_line()
+    print(line)
+    print('Тип допускает создание одним запросом: %s' % ('да' if one_call(t) else 'НЕТ — привязке нужны настройки (%s); настраивается в интерфейсе Gina' % ', '.join(t['binding_schema'])))
     print('Поля настройки (--base-url для base_url, остальные через --set поле=значение):')
     for k, v in fields(t).items():
         extra = '; '.join(x for x in ('по умолчанию %s' % json.dumps(v['default'], ensure_ascii=False) if 'default' in v else '',
@@ -288,6 +322,8 @@ def cmd_describe(a):
 
 def cmd_secret_file(a):
     t = type_or_exit(load_types(), a.type)
+    if connect_supported() is False:
+        sys.exit(NO_CONNECT)
     if not re.match(r'^[a-z0-9][a-z0-9._-]{0,63}$', a.name):
         sys.exit('имя файла: строчные латинские буквы, цифры, точка, дефис, подчёркивание')
     if a.name + '.env' in c.SECRET_FILES:
@@ -312,9 +348,12 @@ def cmd_secret_put(a):
     slot = a.slot or (next(iter(known)) if len(known) == 1 else None)
     if slot not in known:
         sys.exit('укажи, какой это ключ: один из %s' % ', '.join(known))
-    value = sys.stdin.read().strip()
+    if a.from_file:
+        src = os.path.expanduser(a.from_file); value = open(src, encoding='utf-8').read().strip(); os.remove(src)
+    else:
+        value = sys.stdin.read().strip()
     if not value or '\n' in value:
-        sys.exit('ключ читается из стандартного ввода одной строкой: printf %s "<значение>" | python3 scripts/adapter_setup.py secret-put …')
+        sys.exit('ключ — одна строка: запиши его своим инструментом записи файлов во временный файл и передай --from-file <путь> (файл будет удалён)')
     os.makedirs(ADAPTER_SECRETS, mode=0o700, exist_ok=True)
     path = os.path.join(ADAPTER_SECRETS, a.name + '.env')
     keep = [l for l in (open(path, encoding='utf-8').read().split('\n') if os.path.exists(path) else []) if l.strip() and not l.startswith(slot + '=') and not l.startswith(slot + '.')]
@@ -445,6 +484,8 @@ def after_create(inst_id, binding_id, t):
 
 def cmd_connect(a):
     types = load_types(); t = type_or_exit(types, a.type)
+    if connect_supported() is False:
+        sys.exit(NO_CONNECT)
     if not one_call(t):
         sys.exit('тип %s мастер не создаёт: его привязке нужны настройки (%s). Настройте подключение в интерфейсе Gina; после этого '
                  'python3 scripts/adapter_setup.py list покажет его.' % (t['key'], ', '.join(t['binding_schema'])))
@@ -471,6 +512,7 @@ def cmd_connect(a):
     print('  секрет:   %s' % ('из файла %s: %s (значения не показываются)' % (spath, ', '.join(
         '%s — %s' % (k, 'строка' if isinstance(v, str) else 'поля ' + ', '.join(v)) for k, v in secrets.items())) if secrets else 'не нужен'))
     print('  что произойдёт: секрет уйдёт в хранилище секретов инстанса; появится подключение и адрес, по которому агенты ходят во внешнюю систему.')
+    print('  предупреди оператора: ключ проверяется уже после создания. Окажется неверным — подключение придётся убрать, а ключ останется в хранилище (удаляет только владелец инстанса). Пусть сверит ключ до «да».')
     if a.dry_run:
         print('Пробный прогон: ничего не создано.'); return
     if not a.confirmed_by:
@@ -553,7 +595,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(); sub = ap.add_subparsers(dest='cmd', required=True)
     sub.add_parser('list'); sub.add_parser('readiness')
     p = sub.add_parser('note'); p.add_argument('type'); p.add_argument('--base-url')
-    p = sub.add_parser('secret-put'); p.add_argument('type'); p.add_argument('name'); p.add_argument('slot', nargs='?')
+    p = sub.add_parser('secret-put'); p.add_argument('type'); p.add_argument('name'); p.add_argument('slot', nargs='?'); p.add_argument('--from-file')
     p = sub.add_parser('types'); p.add_argument('--all', action='store_true')
     sub.add_parser('describe').add_argument('type')
     p = sub.add_parser('secret-file'); p.add_argument('type'); p.add_argument('name')

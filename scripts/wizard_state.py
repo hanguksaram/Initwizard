@@ -21,6 +21,8 @@
                 mm_channel, human_reviewer, project_owner, branch_rule, agent_transitions
   люди и время: timezone (часовой пояс команды, например «UTC+7, Новосибирск»), owner_contact (куда писать владельцу проекта),
                 reviewers_by_repo («api: petrova; web: не назначен»), ui_access (как агенты получают вход в интерфейс продукта)
+                work_hours (рабочие дни и часы команды), out_of_scope (что к проекту не относится), docs_location (где документация),
+                knowledge_contact (кто в команде ответит на вопросы о проекте, на которые оператор не знает ответа)
   методология:  methodology_project, default_branch, poc_branch
   сторож:       watch_interval_minutes, daily_summary_utc_hour
 """
@@ -31,12 +33,14 @@ import common as c
 KEYS = ['project_name', 'product_summary', 'code_base', 'code_host', 'tracker', 'tracker_project', 'ui_urls', 'product_namespaces',
         'mm_channel', 'human_reviewer', 'project_owner', 'branch_rule', 'agent_transitions',
         'timezone', 'owner_contact', 'reviewers_by_repo', 'ui_access', 'instance_channel',
+        'out_of_scope', 'work_hours', 'docs_location', 'knowledge_contact',
         'methodology_project', 'default_branch', 'poc_branch', 'watch_interval_minutes', 'daily_summary_utc_hour']
 FEATURES = ['gitlab', 'jira', 'code_conventions', 'product_ui']
 
 
 def show(w):
-    print('МАСТЕР УСТАНОВКИ: %s' % ('ПРОЙДЕН — режим обычной работы (см. HANDOFF.md, «После установки»)' if w.get('completed') else 'не завершён'))
+    part = [n for n in c.STEPS if (w['steps'].get(n) or {}).get('status') == 'partial']
+    print('МАСТЕР УСТАНОВКИ: %s' % (('ПРОЙДЕН%s — режим обычной работы (см. HANDOFF.md, «После установки»)' % (', НО УСТАНОВКА ЧАСТИЧНАЯ (шаги %s)' % ', '.join(part) if part else '')) if w.get('completed') else 'не завершён'))
     for n, title in c.STEPS.items():
         s = w['steps'].get(n) or {}
         print('  шаг %s (%s): %s%s' % (n, title, {'start': 'идёт', 'done': 'пройден', 'partial': 'пройден частично'}.get(s.get('status'), 'не начат'),
@@ -54,7 +58,7 @@ def show(w):
     if w.get('decisions'):
         print('Решения оператора:'); [print('  [шаг %s, %s] %s' % (d['step'], d['ts'][:16], d['text'])) for d in w['decisions']]
     if w.get('confirmations'):
-        print('Согласия на действия (последние 8 из %d):' % len(w['confirmations']))
+        print('Согласия на действия (%s; весь журнал — consents):' % ('последние 8 из %d' % len(w['confirmations']) if len(w['confirmations']) > 8 else 'всего %d' % len(w['confirmations'])))
         [print('  [%s] %s ← «%s»' % (x['ts'][:16], x['action'], x['text'])) for x in w['confirmations'][-8:]]
     r = c.load_state('rollout.json')
     if r:

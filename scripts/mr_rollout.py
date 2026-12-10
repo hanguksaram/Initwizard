@@ -10,7 +10,9 @@
   python3 scripts/mr_rollout.py open <id>             — ветка → коммит → MR → проверка (CI, предпросмотр)
   python3 scripts/mr_rollout.py verify <id>|all       — повторить проверку / сверку (безопасно запускать сколько угодно раз)
   python3 scripts/mr_rollout.py merge <id> --confirmed-by "<дословный ответ оператора>"
-  python3 scripts/mr_rollout.py skip <id> --reason "<почему>"     — пропустить; открытый MR закрывается
+  python3 scripts/mr_rollout.py skip <id> --dry-run   — что будет значить пропуск элемента (ничего не пропускает)
+  python3 scripts/mr_rollout.py skip <id> --reason "<почему>" [--after-warning "<ответ оператора>"]
+                                                      — пропустить; открытый MR закрывается. Базовый элемент — только с --after-warning
   python3 scripts/mr_rollout.py keep skill|agent <имя> --confirmed-by "<ответ оператора>"
                                                       — перенести в ветку POC навык или агента, который действует на инстансе сейчас
                                                         и нужен оператору (как есть, без правок); дальше обычный цикл по выданному номеру
@@ -74,7 +76,12 @@ PLACEHOLDERS = (('project_name', 'PROJECT_NAME', 'проект'), ('code_base', 
                 ('owner_contact', 'OWNER_CONTACT', 'не указано'), ('timezone', 'TIMEZONE', 'не указан'),
                 ('agent_transitions', 'AGENT_TRANSITIONS', 'не разрешены: агент статусы задач не меняет, только комментирует'),
                 ('ui_access', 'UI_ACCESS', 'не предусмотрен: сценарии за входом агент сам не проходит и пишет «не проверено: нет входа»'),
-                ('instance_channel', 'INSTANCE_CHANNEL', 'не установлено'))
+                ('instance_channel', 'INSTANCE_CHANNEL', 'не подключён'),
+                ('product_summary', 'PRODUCT_SUMMARY', 'описание продукта команда не дала'),
+                ('out_of_scope', 'OUT_OF_SCOPE', 'команда не назвала; сомневаешься, относится ли просьба к проекту, — считай, что относится'),
+                ('branch_rule', 'BRANCH_RULE', 'своего правила команда не назвала'),
+                ('reviewers_by_repo', 'REVIEWERS_BY_REPO', 'по репозиториям отдельно не названы'),
+                ('work_hours', 'WORK_HOURS', 'не названы'), ('docs_location', 'DOCS_LOCATION', 'команда не назвала'))
 
 
 def applicable(item):
@@ -126,6 +133,8 @@ def render_agent(text):
     """Из набора навыков агента убираются навыки, чей признак выключен."""
     meta = json.loads(text); sf = MANIFEST.get('skill_features') or {}
     meta['skills'] = [s for s in meta.get('skills') or [] if s not in sf or c.feature(sf[s])]
+    if isinstance(meta.get('description'), str):
+        meta['description'] = ' '.join(render(meta['description']).split())     # описание тоже собирается под признаки
     return json.dumps(meta, ensure_ascii=False, indent=2) + '\n'
 
 
@@ -244,7 +253,7 @@ def warn_once(item_id, warnings):
     s = state(); seen = s.setdefault('warnings_seen', {})
     for w in warnings or []:
         if w in seen and seen[w] != item_id:
-            print('  предупреждение ядра (то же, что на элементе %s, решается не этим элементом): %s' % (seen[w], w[:90]))
+            print('  предупреждение ядра (то же, что на элементе %s, решается не этим элементом): %s' % (seen[w], w))
         else:
             seen.setdefault(w, item_id)
             print('  ПРЕДУПРЕЖДЕНИЕ ЯДРА: %s' % w)
@@ -394,6 +403,16 @@ def cmd_allow_open(a):
     if not (a.confirmed_by or '').strip():
         sys.exit('нужен дословный ответ оператора: --confirmed-by "..."')
     c.confirm(OPEN_CONSENT, a.confirmed_by); print('записано: мастер может создавать ветки и merge request-ы в ветке POC; каждое влитие — по отдельному согласию')
+    g = gitlab()
+    st, p = g.p('GET', ''); st2, b = g.p('GET', '/repository/branches/' + q(g.branch))
+    perm = (p.get('permissions') or {}) if st == 200 and isinstance(p, dict) else {}
+    level = max((perm.get('project_access') or {}).get('access_level') or 0, (perm.get('group_access') or {}).get('access_level') or 0)
+    if st2 == 200 and isinstance(b, dict) and b.get('protected') and level < 40 and not b.get('developers_can_merge'):
+        allst = state(); allst['merge_by_operator'] = True; c.save_state('rollout.json', allst)
+        print('ПРАВО ВЛИТИЯ: ветка POC защищена, а у токена мастера уровень %s — вливать он не сможет. Скажи оператору сейчас, до первого элемента: '
+              '«кнопку Merge у каждого изменения будете нажимать вы; либо выдайте токену право влития в эту ветку — тогда буду вливать сам после вашего "да"».' % level)
+    else:
+        print('Право влития: по настройкам ветки препятствий не видно; окончательно выяснится на первом влитии (GitLab может отказать — тогда вливать будет оператор).')
 
 
 def cmd_diff(a):
@@ -539,7 +558,41 @@ def cmd_merge(a):
     sys.exit(0 if check_merged(g, item, s, is_live) else 1)
 
 
+def consequences(item):
+    """Что значит пропуск элемента — строками для оператора."""
+    out = []
+    if item['kind'] == 'role':
+        out.append('правила этой роли на инстансе после переключения останутся ПРЕЖНИМИ: ядро не трогает роль, которой нет в ветке.')
+    elif item['kind'] in ('skill', 'agent'):
+        out.append('%s «%s» на инстанс не попадёт; одноимённый прежний после переключения будет выключен.' % ('навык' if item['kind'] == 'skill' else 'агент', item['name']))
+    refs = []
+    for o in ALL_ITEMS:
+        if o['id'] == item['id'] or o['kind'] == 'automation' or o.get('inline') or not applicable(o)[0]:
+            continue
+        try:
+            if any(('`%s`' % expected_entity(item)) in txt or ('"%s"' % item['name']) in txt for _, txt in files_of(o)): refs.append(o['id'])
+        except SystemExit:
+            pass
+    if refs:
+        out.append('на него ссылаются тексты элементов: %s — агенты будут отсылаться к тому, чего нет.' % ', '.join(refs))
+    dependents = [i['id'] for i in ALL_ITEMS if item['id'] in i.get('depends', [])]
+    if dependents:
+        out.append('от него зависят элементы: %s — без него они не откроются.' % ', '.join(dependents))
+    if item.get('core'):
+        out.append('ЭТО БАЗОВЫЙ ЭЛЕМЕНТ. ' + (item.get('core_note') or 'На него опираются остальные тексты.') +
+                   ' Переключение инстанса без него скрипт выполнит только по отдельному подтверждению оператора.')
+    return out
+
+
 def cmd_skip(a):
+    item = ITEMS[a.id]; cons = consequences(item)
+    if a.dry_run or (item.get('core') and not (a.after_warning or '').strip()):
+        print('Пропуск элемента %s (%s) — что это значит:' % (a.id, item['slug']))
+        for x in cons: print('  - ' + x)
+        if a.dry_run:
+            print('Ничего не пропущено: это только показ последствий.'); return
+        sys.exit('Базовый элемент пропускается только после того, как оператор услышал это предупреждение. Зачитай его и повтори:\n'
+                 '  skip %s --reason "<причина>" --after-warning "<ответ оператора на предупреждение>"' % a.id)
     if not (a.reason or '').strip():
         sys.exit('нужна причина словами оператора: --reason "..."')
     g = gitlab(); s = state()['items'].get(a.id) or {}
@@ -549,29 +602,11 @@ def cmd_skip(a):
         st, r = g.p('PUT', '/merge_requests/%d' % s['iid'], {'state_event': 'close'})
         g.p('DELETE', '/repository/branches/' + q(s['branch']))
         print('открытый MR !%s %s' % (s['iid'], 'закрыт, его ветка удалена' if st < 300 else 'закрыть не удалось (HTTP %s) — закрой в GitLab вручную' % st))
-    put(a.id, state='skipped', reason=a.reason); c.note_decision(4, 'элемент %s (%s) пропущен: %s' % (a.id, ITEMS[a.id]['slug'], a.reason))
-    item = ITEMS[a.id]
+    put(a.id, state='skipped', reason=a.reason)
+    c.note_decision(4, 'элемент %s (%s) пропущен: %s%s' % (a.id, item['slug'], a.reason, ('; предупреждение о базовом элементе зачитано, ответ: ' + a.after_warning) if item.get('core') else ''))
     print('Что это значит:')
-    if item['kind'] == 'role':
-        print('  - правила этой роли на инстансе после переключения останутся ПРЕЖНИМИ: ядро не трогает роль, которой нет в ветке.')
-    elif item['kind'] in ('skill', 'agent'):
-        print('  - %s «%s» на инстанс не попадёт; одноимённый прежний после переключения будет выключен.' % ('навык' if item['kind'] == 'skill' else 'агент', item['name']))
-    refs = []
-    for o in ALL_ITEMS:
-        if o['id'] == a.id or o['kind'] == 'automation' or o.get('inline') or not applicable(o)[0]: continue
-        try:
-            if any(('`%s`' % expected_entity(item)) in txt or ('"%s"' % item['name']) in txt for _, txt in files_of(o)): refs.append(o['id'])
-        except SystemExit:
-            pass
-    if refs:
-        print('  - на него ссылаются тексты элементов: %s — агенты будут отсылаться к тому, чего нет.' % ', '.join(refs))
-    if item.get('core'):
-        print('  - ЭТО БАЗОВЫЙ ЭЛЕМЕНТ: на него опираются остальные тексты (границы задачи, уборка, запрет необратимого, порядок шагов). '
-              'Скажи оператору прямо: без него методология неполна; перед переключением скрипт напомнит об этом.')
-    dependents = [i['id'] for i in ALL_ITEMS if a.id in i.get('depends', [])]
+    for x in cons: print('  - ' + x)
     print('элемент %s пропущен. Вернуть позже: open %s.' % (a.id, a.id))
-    if dependents:
-        print('От него зависят элементы: %s — при их открытии скрипт скажет, чего не хватает.' % ', '.join(dependents))
 
 
 def cmd_status(_):
@@ -603,9 +638,8 @@ def cmd_keep(a):
     g = gitlab()
     before = c.load_state('source_before.json')
     cfg = (before or {}).get('config') or (c.load_state('prompt_source.json') or {}).get('config') or {}
-    if cfg.get('mode') != 'git' or not cfg.get('project') or not cfg.get('branch'):
-        sys.exit('инстанс до установки брал методологию не из Git — файла, который можно перенести как есть, нет. Попроси у оператора текст навыка '
-                 'и заведи его обычным элементом (HANDOFF.md, «Добавить нового агента или навык»).')
+    if not cfg.get('project') or not cfg.get('branch'):
+        sys.exit('не известно, какую ветку инстанс читал до установки: выполни python3 scripts/access_check.py --only gina и повтори')
     if cfg.get('branch') == g.branch and (cfg.get('project') or '').strip('/') == g.project:
         sys.exit('источник «до установки» не сохранён: инстанс уже читает ветку POC')
     folder = '%ss/%s' % (a.kind, a.name); pid = q((cfg['project'] or '').strip('/'))
@@ -678,7 +712,7 @@ if __name__ == '__main__':
         p = sub.add_parser(name); p.add_argument('id', choices=sorted(ITEMS) + (['all'] if name == 'verify' else []))
         if name == 'open': p.add_argument('--replace-confirmed-by', default='')
         if name == 'merge': p.add_argument('--confirmed-by', default='')
-        if name == 'skip': p.add_argument('--reason', default='')
+        if name == 'skip': p.add_argument('--reason', default=''); p.add_argument('--dry-run', action='store_true'); p.add_argument('--after-warning', default='')
     a = ap.parse_args()
     {'plan': cmd_plan, 'allow-open': cmd_allow_open, 'diff': cmd_diff, 'open': cmd_open, 'verify': cmd_verify, 'merge': cmd_merge,
      'skip': cmd_skip, 'status': cmd_status, 'confirmations': cmd_confirmations, 'preview-branch': cmd_preview_branch,

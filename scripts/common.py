@@ -172,7 +172,7 @@ def proxy_fetch(paths, timeout=120):
               r'process.stdout.write(JSON.stringify(out))})')
     rc, out, err = kubectl(['exec', '-i', 'deploy/gina-evd', '--', 'node', '-e', script], timeout=timeout, stdin=json.dumps(list(paths)))
     if rc != 0:
-        raise RuntimeError('чтение через прокси Gina не удалось (нужно право exec в под gina-evd): %s' % (err or out).strip()[:160])
+        raise RuntimeError('чтение через прокси Gina не удалось: %s' % kubectl_error(err or out))
     data = json.loads(out)
     return {p: (v.get('s'), v.get('b'), v.get('h') or {}) for p, v in data.items()}
 
@@ -189,8 +189,18 @@ def core_call(requests, timeout=120):
               r'catch(e){out.push({s:0,b:String(e.message)})}}process.stdout.write(JSON.stringify(out))})')
     rc, out, err = kubectl(['exec', '-i', 'deploy/gina-evd', '--', 'node', '-e', script], timeout=timeout, stdin=json.dumps(list(requests)))
     if rc != 0:
-        raise RuntimeError('обращение к ядру Gina через kubectl не удалось (нужно право exec в под gina-evd): %s' % (err or out).strip()[:160])
+        raise RuntimeError('обращение к ядру Gina через kubectl не удалось: %s' % kubectl_error(err or out))
     return [(v.get('s'), v.get('b')) for v in json.loads(out)]
+
+
+def kubectl_error(text):
+    """Причина отказа kubectl одной короткой фразой, без обрыва посреди слова."""
+    text = ' '.join(str(text).split())
+    if 'orbidden' in text and 'exec' in text:
+        return 'у доступа к Kubernetes нет права exec в под ядра'
+    if 'orbidden' in text:
+        return 'доступ к Kubernetes запрещён для этого действия'
+    return (text[:200].rsplit(' ', 1)[0] + '…') if len(text) > 200 else (text or 'kubectl не ответил')
 
 
 def core_get(path, timeout=120):
@@ -200,12 +210,12 @@ def core_get(path, timeout=120):
         st, d = core_call([{'path': path}], timeout=timeout)[0]
         return st, d, 'изнутри пространства инстанса'
     except Exception as e:
-        why = str(e)[:90]
+        why = str(e).split(': ', 1)[-1]
     try:
         st, d = Gina().call('GET', path, timeout=timeout)
     except SystemExit:
         return 0, 'нет ни права exec в под ядра, ни файла gina.env', 'не прочитано'
-    return st, d, 'через внешний API (изнутри пода не получилось: %s)' % why
+    return st, d, 'через внешний API, токеном из gina.env (изнутри пода прочитать нельзя: %s)' % why
 
 
 PERSONAL_TOKEN_HELP = (

@@ -228,8 +228,10 @@ def cmd_detect(_):
         'есть' if 'gitlab' in aliases else 'НЕТ', 'есть' if 'jira' in aliases else 'НЕТ', ', '.join(str(x['name']) for x in out if x['direction'] == 'conversation') or 'нет'))
     print('Запиши признаки: python3 scripts/wizard_state.py feature gitlab on|off "<основание>" и то же для jira.')
     chans = [str(x['name']) for x in out if x['direction'] == 'conversation' and x['state'] == 'active']
-    print('Канал, подключённый к инстансу, запиши как есть: python3 scripts/wizard_state.py set instance_channel "%s" — и спроси оператора, тот ли это канал, где пишет команда.'
-          % (', '.join(chans) or 'не подключён'))
+    if chans:
+        print('Канал, подключённый к инстансу, запиши как есть: python3 scripts/wizard_state.py set instance_channel "%s" — и спроси оператора, тот ли это канал, где пишет команда.' % ', '.join(chans))
+    else:
+        print('Канал общения к инстансу не подключён: instance_channel не задавай и про канал команды не спрашивай — оператор знает это с шага 2.')
 
 
 def cmd_tracker(_):
@@ -243,21 +245,32 @@ def cmd_tracker(_):
     if proj[0] != 200:
         sys.exit('проект «%s» в Jira через прокси Gina не читается: HTTP %s' % (key, proj[0]))
     issues = (srch[1] or {}).get('issues') or [] if srch[0] == 200 else []
-    trans = []
-    if issues:
-        t = c.proxy_fetch([P + '/issue/%s/transitions' % issues[0]['key']])[P + '/issue/%s/transitions' % issues[0]['key']]
-        trans = [{'name': x['name'], 'to': x['to']['name']} for x in ((t[1] or {}).get('transitions') or [])] if t[0] == 200 else []
+    trans, by_status = [], {}
+    seen = {}
+    for it in issues:                                   # по одной задаче на каждый встреченный статус
+        seen.setdefault(it['fields']['status']['name'], it['key'])
+    if seen:
+        tp = {stn: P + '/issue/%s/transitions' % k for stn, k in seen.items()}
+        got = c.proxy_fetch(list(tp.values()))
+        for stn, path in tp.items():
+            st_, body = got[path][0], got[path][1]
+            by_status[stn] = [{'name': x['name'], 'to': x['to']['name']} for x in ((body or {}).get('transitions') or [])] if st_ == 200 else None
+        trans = by_status.get(issues[0]['fields']['status']['name']) or []
     data = {'key': key, 'name': proj[1].get('name'), 'user': (r[paths[0]][1] or {}).get('name') if r[paths[0]][0] == 200 else None,
             'issue_types': [x['name'] for x in proj[1].get('issueTypes') or []],
             'statuses': sorted({s['name'] for t in (sts[1] if sts[0] == 200 and isinstance(sts[1], list) else []) for s in t.get('statuses', [])}),
             'issues_total': (srch[1] or {}).get('total') if srch[0] == 200 else None,
             'sample': [{'key': i['key'], 'status': i['fields']['status']['name'], 'type': i['fields']['issuetype']['name'], 'summary': i['fields']['summary'][:80]} for i in issues],
-            'sample_transitions': {'issue': issues[0]['key'] if issues else None, 'transitions': trans}}
+            'sample_transitions': {'issue': issues[0]['key'] if issues else None, 'transitions': trans}, 'transitions_by_status': by_status}
     save('tracker', data, 'через прокси Gina, пользователь %s' % data['user'])
     print('Jira, проект %s «%s»: типы %s; статусы %s; задач %s' % (key, data['name'], ', '.join(data['issue_types']), ', '.join(data['statuses']), data['issues_total']))
-    if trans:
-        print('Переходы, доступные техническому пользователю у %s: %s' % (issues[0]['key'], ', '.join('%s → %s' % (x['name'], x['to']) for x in trans)))
-    print('Какие переходы РАЗРЕШЕНЫ агентам — решает оператор: python3 scripts/wizard_state.py set agent_transitions "<перечень или «не разрешено»>"')
+    for stn, tr in by_status.items():
+        print('Переходы, доступные техническому пользователю из статуса «%s»: %s' % (stn, 'не прочитаны' if tr is None else (', '.join('%s → %s' % (x['name'], x['to']) for x in tr) or 'нет')))
+    missing = [s_ for s_ in data['statuses'] if s_ not in by_status]
+    if missing:
+        print('Из статусов %s переходы не смотрел: среди последних задач таких нет. Есть ли у технического пользователя переход «на ревью», этим выводом не подтверждено.' % ', '.join(missing))
+    print('Какие переходы РАЗРЕШЕНЫ агентам — решает оператор: python3 scripts/wizard_state.py set agent_transitions "<перечень>". '
+          'Не разрешает никаких — ключ не записывай: агенты получат готовое «не разрешены: агент статусы задач не меняет, только комментирует».')
 
 
 def cmd_env(_):
@@ -289,7 +302,9 @@ def cmd_env(_):
         res.append(item)
     for item in res:
         if item.get('ci_tools'):
-            print('%s — инструменты, которыми проверяет CI репозиториев: есть %s; НЕТ %s' % (item['pod'], ', '.join(item['ci_tools']['есть']) or '—', ', '.join(item['ci_tools']['нет']) or '—'))
+            print('%s — из инструментов, которыми проверяет CI репозиториев, в поде есть: %s; нет: %s' % (item['pod'], ', '.join(item['ci_tools']['есть']) or 'ни одного', ', '.join(item['ci_tools']['нет']) or 'все на месте'))
+        if item.get('tools'):
+            print('%s — браузер без окна (playwright), которым открывают интерфейс продукта: %s' % (item['pod'], 'есть' if 'playwright' in item['tools']['есть'] else 'не найден'))
     if not (facts().get('ci') or {}).get('data'):
         print('Команды CI не собраны (исследование сборок не проводилось) — какие инструменты нужны проверкам проекта, по этому выводу не видно.')
     save('env', res, 'kubectl, пространство инстанса')
@@ -404,7 +419,7 @@ def cmd_ui(a):
         print('  страница входа: %s; вход выполнен: %s; ссылок навигации: %d; страниц пройдено: %d' % (
             'да' if d.get('login_form') else ('да — портал входа без поля пароля на первой странице: войти под учётной записью мастер не умеет' if d.get('login_portal') else 'нет'), 'да' if d.get('logged_in') else 'нет', len(d.get('nav') or []), len(d.get('pages') or [])))
         for pg in (d.get('pages') or [])[:8]:
-            print('    %-40s %s' % (str(pg.get('url', ''))[-40:], '; '.join(pg.get('headings') or [])[:80]))
+            print('    %-40s %s' % (urllib.parse.urlsplit(str(pg.get('url', ''))).path[-40:] or '/', '; '.join(pg.get('headings') or [])[:80]))
     print('Полный результат: state/project/ui.json. Обход только открывает ссылки: формы не отправляет, кнопки не нажимает.')
 
 

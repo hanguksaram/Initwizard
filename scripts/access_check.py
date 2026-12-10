@@ -33,7 +33,8 @@ def check_secret_files():
             missing = [k for k in keys if not env.get(k)]
             add('секреты', name, 'FAIL' if missing else 'OK', ('не заполнено: ' + ', '.join(missing)) if missing else 'заполнен')
         else:
-            add('секреты', name, 'OK' if filled else 'MISS', 'заполнен' if filled else 'шаблон не заполнен; нужен для: ' + what)
+            if filled:      # незаполненные необязательные доступы названы ниже, в своих группах, — не дублируем
+                add('секреты', name, 'OK', 'заполнен')
 
 
 def check_gitlab():
@@ -84,11 +85,10 @@ def check_gina():
         add('Gina', 'токен владельца', 'FAIL', 'GET /api/prompt-source → %s; это не токен владельца инстанса или он не действует' % st)
         return
     cfg, status = ps.get('config') or {}, ps.get('status') or {}
-    mode = cfg.get('mode')
     # Чтение доступно и персональному токену. Отличить его можно только вызовом, который разрешён одному владельцу:
     # предпросмотр ветки, которую инстанс читает сейчас. Предпросмотр ничего не применяет.
-    kind, note = 'unknown', 'читает настройки; предпросмотр не проверялся (инстанс не в режиме git — проверка будет на шаге 4)'
-    if mode == 'git' and cfg.get('project') and cfg.get('branch'):
+    kind, note = 'unknown', 'читает настройки; предпросмотр не проверялся — права на шаг 4 не подтверждены'
+    if cfg.get('project') and cfg.get('branch'):
         st2, pv = g.call('POST', '/api/prompt-source/preview', {'instance_id': cfg.get('instance_id'), 'project': cfg['project'], 'branch': cfg['branch']}, timeout=180)
         if c.personal_token_refusal(st2, pv):
             kind, note = 'personal', ('это ПЕРСОНАЛЬНЫЙ токен, а не токен владельца: читать настройки им можно, а предпросмотр ветки и переключение инстанса ядро отклоняет. '
@@ -97,10 +97,10 @@ def check_gina():
             kind, note = 'owner', 'действует; предпросмотр ветки разрешён'
         else:
             note = 'читает настройки; предпросмотр текущей ветки ответил HTTP %s — права на шаг 4 не подтверждены' % st2
+    if kind == 'unknown' and any((x.get('preview') or {}).get('ok') for x in (c.load_state('rollout.json', {'items': {}}) or {}).get('items', {}).values()):
+        kind, note = 'owner', 'действует; предпросмотр ветки подтверждён накатом на шаге 4'
     add('Gina', 'токен владельца', {'owner': 'OK', 'personal': 'WARN', 'unknown': 'WARN'}[kind], note)
-    add('Gina', 'источник промптов', 'OK' if mode == 'git' else 'WARN',
-        'инстанс читает репозиторий %s, ветку %s (режим %s, состояние %s)' % (cfg.get('project'), cfg.get('branch'), mode, status.get('state'))
-        + ('' if mode == 'git' else ' — режим не git: методология из Git не применяется, переключение на ветку POC включит режим git'))
+    add('Gina', 'источник промптов', 'OK', 'инстанс читает репозиторий %s, ветку %s (состояние %s)' % (cfg.get('project'), cfg.get('branch'), status.get('state')))
     s = c.settings()
     if s.get('methodology_project') and (cfg.get('project') or '').strip('/') != s['methodology_project'].strip('/'):
         add('Gina', 'репозиторий инстанса и репозиторий мастера', 'WARN', 'инстанс читает %s, а мастеру задан %s — при переключении инстанс сменит и репозиторий; '
@@ -124,7 +124,9 @@ def check_k8s():
                              ('события', ['auth', 'can-i', 'list', 'events'], 'MISS')):
         rc, out, _ = c.kubectl(args)
         ok = out.strip() == 'yes'
-        add('k8s', what, 'OK' if ok else need, ('есть' if ok else 'НЕТ') + {'exec в поды': '' if ok else ': подключения на шаге 2 мастер создать не сможет, прокси и счётчик операций не проверит'}.get(what, ''))
+        add('k8s', what, 'OK' if ok else need, ('есть' if ok else 'НЕТ') + {'exec в поды': '' if ok else ': создавать подключения мастер не может, прокси и счётчик операций не проверяются'}.get(what, ''))
+    rc_t, out_t, _ = c.kubectl(['top', 'pods', '--no-headers'])
+    add('k8s', 'метрики подов', 'OK' if rc_t == 0 else 'MISS', 'есть' if rc_t == 0 else 'нет: потребление памяти сторож показывать не будет')
     core_pod = any(n.startswith('gina-evd') for n in names)
     add('k8s', 'под ядра Gina (gina-evd)', 'OK' if core_pod else 'FAIL', 'есть' if core_pod else 'в пространстве нет пода gina-evd — это не пространство инстанса Gina; проверь K8S_NAMESPACE')
     env = c.load_env('k8s.env')

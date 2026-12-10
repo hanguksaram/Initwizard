@@ -90,6 +90,7 @@ import itertools, mr_rollout as R
 FEATS = sorted(man.get('features') or {})
 skill_item = {i['name']: i for i in man['items'] if i['kind'] == 'skill'}
 agent_item = {i['name']: i for i in man['items'] if i['kind'] == 'agent'}
+CURRENT = {f for f in FEATS if c.feature(f)}
 def lint_combo(on):
     feat = lambda n: n in on
     app = lambda it: not it.get('feature') or feat(it['feature'])
@@ -102,8 +103,8 @@ def lint_combo(on):
             if not os.path.exists(full):
                 continue                                   # навык проекта ещё не составлен
             src = open(full, encoding='utf-8').read()
-            if it.get('generated') and 'ЗАПОЛНИ' in src:
-                continue
+            if it.get('generated') and ('ЗАПОЛНИ' in src or on != CURRENT):
+                continue          # навык проекта составлен под нынешние признаки: проверяется только для них
             rel = f[len(man['strip_prefix']):]
             if f.endswith('.json'):
                 if f.endswith('/agent.json'):
@@ -127,11 +128,12 @@ def lint_combo(on):
                     code = not code
                 if code or s_.startswith('|'):
                     continue
-                if re.search(r'(^| )[,;:.]( |$)', s_) or '()' in s_ or re.search(r'[а-яё`»)] {2,}[а-яё`«(]', s_) or s_ in ('-', '2.', '3.', '4.', '5.'):
+                if re.search(r'(^| )[,;:.]( |$)', s_) or '()' in s_ or re.search(r'[а-яё`»)] {2,}[а-яё`«(]', s_) or s_ in ('-', '2.', '3.', '4.', '5.') or ln_ != ln_.rstrip() or re.search(r'\bни в [а-яё]+\.$', s_):
                     P.append('%s %s: после сборки осталась оборванная фраза: «%s»' % (rel, label, s_[:90]))
 for n in range(len(FEATS) + 1):
     for on in itertools.combinations(FEATS, n):
         lint_combo(set(on))
+GENERATED_OK = True
 P[:] = list(dict.fromkeys(P))
 
 # Навыки, составленные мастером: то, что агентам Gina читать нельзя или бессмысленно.
@@ -147,8 +149,8 @@ for it in man['items']:
         if word in txt.lower(): W.append('%s: слово «%s» агентам Gina ничего не говорит — замени («команда», «не назначен») или убери' % (name, word))
     if re.search(r'запроси[^.\n]{0,60}(учётн|парол|логин|токен)', txt.lower()):
         W.append('%s: текст велит агенту запрашивать учётные данные — это противоречит правилам исполнителя; правило о входе одно: строка «Вход … для агентов»' % name)
-    if re.search(r'127\.0\.0\.1|localhost', txt):
-        W.append('%s: адрес с 127.0.0.1 или localhost из пода исполнителя не откроется — запиши адрес, видимый из пода, или пометь «из пода не проверено»' % name)
+    if any(re.search(r'127\.0\.0\.1|localhost', l_) and not re.search(r'не проверен|из пода', l_) for l_ in txt.split('\n')):
+        W.append('%s: адрес с 127.0.0.1 или localhost из пода исполнителя может не открыться — запиши адрес, видимый из кластера, или допиши в ту же строку «из пода не проверено»' % name)
     filled = R.render(txt, settings=c.settings())
     if 'Значение «не назначен»' in filled and filled.count('не назначен') + filled.count('не указан') <= 2:
         W.append('%s: осталась шаблонная строка про «не назначен», хотя все значения заполнены — удали её' % name)
@@ -159,7 +161,7 @@ ids = [i['id'] for i in man['items']]
 for i in man['items']:
     for dep in i.get('depends', []):
         if dep not in ids or ids.index(dep) >= ids.index(i['id']): P.append('ROLLOUT.json: элемент %s зависит от %s, который идёт не раньше' % (i['id'], dep))
-print('\n'.join(P) if P else 'OK: навыков к установке %d, агентов %d, элементов наката %d' % (len(skills), len(os.listdir(os.path.join(ROOT, 'agents'))), len(ids)))
+print('\n'.join(P) if P else 'OK: навыков к установке %d, агентов %d, элементов наката %d' % (len(skills), sum(1 for i in man['items'] if i['kind'] == 'agent' and not off(i)), len(ids)))
 if pending and not P:
     print('Ещё не составлены мастером (шаг 3): %s' % ', '.join(pending))
 wanted = [f for f in man.get('features') or {} if c.feature(f)]
