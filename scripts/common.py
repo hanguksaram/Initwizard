@@ -193,9 +193,48 @@ def core_call(requests, timeout=120):
     return [(v.get('s'), v.get('b')) for v in json.loads(out)]
 
 
+def core_get(path, timeout=120):
+    """Чтение у ядра Gina: изнутри его пода (kubectl exec), а если так нельзя — через внешний API токеном из gina.env.
+    Возвращает (статус, данные, каким путём прочитано)."""
+    try:
+        st, d = core_call([{'path': path}], timeout=timeout)[0]
+        return st, d, 'изнутри пространства инстанса'
+    except Exception as e:
+        why = str(e)[:90]
+    try:
+        st, d = Gina().call('GET', path, timeout=timeout)
+    except SystemExit:
+        return 0, 'нет ни права exec в под ядра, ни файла gina.env', 'не прочитано'
+    return st, d, 'через внешний API (изнутри пода не получилось: %s)' % why
+
+
+PERSONAL_TOKEN_HELP = (
+    'ПЕРСОНАЛЬНЫЙ ТОКЕН: этот вызов ядро разрешает только токену владельца инстанса. Это не ошибка в текстах методологии — файлы править не нужно.\n'
+    'Варианты для оператора: (1) получить токен владельца инстанса у администратора платформы и вписать его в gina.env; '
+    '(2) выполнять предпросмотр и переключение самому в интерфейсе Gina; '
+    '(3) с отдельного согласия — мастер выполняет эти вызовы из сессии оператора в интерфейсе (HANDOFF.md, «Персональный токен API Gina»).')
+
+
+def personal_token_refusal(status, body):
+    """True, если ядро отказало потому, что в gina.env персональный токен, а не токен владельца."""
+    text = json.dumps(body, ensure_ascii=False) if isinstance(body, (dict, list)) else str(body)
+    return status in (401, 403) and ('personal' in text.lower() or 'scope' in text.lower()) or 'personal token' in text.lower() or 'personal_token' in text.lower()
+
+
+def kubectl_prefix():
+    """Начало команды kubectl с путём kubeconfig и пространством инстанса — для команд, которые агент набирает сам."""
+    e = load_env('k8s.env', must=True)
+    return 'kubectl --kubeconfig %s -n %s' % (os.path.expanduser(e['KUBECONFIG_PATH']), e['K8S_NAMESPACE'])
+
+
 def confirm(action, text):
     """Записать в журнал дословное согласие оператора на конкретное действие."""
     w = wizard(); w['confirmations'].append({'ts': now(), 'action': action, 'text': text}); save_state(WIZARD, w)
+
+
+def note_decision(step, text):
+    """Записать в журнал решение или обстоятельство, которое оператор должен увидеть в итоге."""
+    w = wizard(); w['decisions'].append({'ts': now(), 'step': str(step), 'text': text}); save_state(WIZARD, w)
 
 
 def save_state(name, data):

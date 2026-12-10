@@ -79,12 +79,82 @@ for d, _, fs in os.walk(ROOT):
     for f in fs:
         if f.endswith('.md') or f.endswith('.json'):
             txt = open(os.path.join(d, f), encoding='utf-8').read()
-            for mm in re.finditer(r'^\[если:!?([a-z_]+)\]', txt, re.M):
+            for mm in re.finditer(r'[\[{]если:!?([a-z_]+)[\]|]', txt):
                 if mm.group(1) not in (man.get('features') or {}): P.append('%s: неизвестный признак в условной строке: %s' % (os.path.relpath(os.path.join(d, f), PACK), mm.group(1)))
 for d, _, fs in os.walk(ROOT):
     for f in fs:
         rel = os.path.relpath(os.path.join(d, f), PACK)
         if rel not in listed: P.append('файл не входит ни в один элемент ROLLOUT.json: ' + rel)
+# Все сочетания признаков: после сборки текста не должно остаться ни меток, ни ссылок на то, что не ставится.
+import itertools, mr_rollout as R
+FEATS = sorted(man.get('features') or {})
+skill_item = {i['name']: i for i in man['items'] if i['kind'] == 'skill'}
+agent_item = {i['name']: i for i in man['items'] if i['kind'] == 'agent'}
+def lint_combo(on):
+    feat = lambda n: n in on
+    app = lambda it: not it.get('feature') or feat(it['feature'])
+    label = '[признаки: %s]' % (', '.join(sorted(on)) or 'все выключены')
+    for it in man['items']:
+        if it['kind'] == 'automation' or not app(it):
+            continue
+        for f in it['files']:
+            full = os.path.join(PACK, f)
+            if not os.path.exists(full):
+                continue                                   # навык проекта ещё не составлен
+            src = open(full, encoding='utf-8').read()
+            if it.get('generated') and 'ЗАПОЛНИ' in src:
+                continue
+            rel = f[len(man['strip_prefix']):]
+            if f.endswith('.json'):
+                if f.endswith('/agent.json'):
+                    for s in json.loads(src).get('skills') or []:
+                        if s not in skill_item: P.append('%s: навыка %s нет в ROLLOUT.json' % (rel, s))
+                continue
+            txt = R.render(src, feature=feat, settings={})
+            for mark in ('[если', '[/если]', '{если', '{{'):
+                if mark in txt: P.append('%s %s: после сборки осталась метка «%s»' % (rel, label, mark))
+            for name, si in list(skill_item.items()) + list(agent_item.items()):
+                if not app(si) and ('`%s`' % name) in txt:
+                    P.append('%s %s: ссылка на `%s`, который при этих признаках не ставится' % (rel, label, name))
+            for fname, phrases in (man.get('absent_phrases') or {}).items():
+                if not feat(fname):
+                    for ph in phrases:
+                        if ph in txt: P.append('%s %s: действие «%s» осталось при выключенном признаке %s' % (rel, label, ph, fname))
+            code = False
+            for ln_ in txt.split('\n'):
+                s_ = ln_.strip()
+                if s_.startswith('```'):
+                    code = not code
+                if code or s_.startswith('|'):
+                    continue
+                if re.search(r'(^| )[,;:.]( |$)', s_) or '()' in s_ or re.search(r'[а-яё`»)] {2,}[а-яё`«(]', s_) or s_ in ('-', '2.', '3.', '4.', '5.'):
+                    P.append('%s %s: после сборки осталась оборванная фраза: «%s»' % (rel, label, s_[:90]))
+for n in range(len(FEATS) + 1):
+    for on in itertools.combinations(FEATS, n):
+        lint_combo(set(on))
+P[:] = list(dict.fromkeys(P))
+
+# Навыки, составленные мастером: то, что агентам Gina читать нельзя или бессмысленно.
+W = []
+for it in man['items']:
+    if not it.get('generated') or off(it):
+        continue
+    md = os.path.join(PACK, it['files'][-1])
+    if not os.path.exists(md) or 'ЗАПОЛНИ' in open(md, encoding='utf-8').read():
+        continue
+    txt = open(md, encoding='utf-8').read(); name = it['name']
+    for word in ('мастер установки', 'мастером установки', 'оператор', 'при установке'):
+        if word in txt.lower(): W.append('%s: слово «%s» агентам Gina ничего не говорит — замени («команда», «не назначен») или убери' % (name, word))
+    if re.search(r'запроси[^.\n]{0,60}(учётн|парол|логин|токен)', txt.lower()):
+        W.append('%s: текст велит агенту запрашивать учётные данные — это противоречит правилам исполнителя; правило о входе одно: строка «Вход … для агентов»' % name)
+    if re.search(r'127\.0\.0\.1|localhost', txt):
+        W.append('%s: адрес с 127.0.0.1 или localhost из пода исполнителя не откроется — запиши адрес, видимый из пода, или пометь «из пода не проверено»' % name)
+    filled = R.render(txt, settings=c.settings())
+    if 'Значение «не назначен»' in filled and filled.count('не назначен') + filled.count('не указан') <= 2:
+        W.append('%s: осталась шаблонная строка про «не назначен», хотя все значения заполнены — удали её' % name)
+    if ln(filled) > 16000:
+        W.append('%s: навык длиннее двух-трёх экранов (%d знаков) — сократи до главного и ссылок на источники' % (name, ln(filled)))
+
 ids = [i['id'] for i in man['items']]
 for i in man['items']:
     for dep in i.get('depends', []):
@@ -95,4 +165,7 @@ if pending and not P:
 wanted = [f for f in man.get('features') or {} if c.feature(f)]
 if not P:
     print('Включённые признаки: %s' % (', '.join(wanted) or 'нет'))
-sys.exit(1 if P else 0)
+if W:
+    print('ЗАМЕЧАНИЯ К СОСТАВЛЕННЫМ НАВЫКАМ (исправь до показа оператору; повтори проверку):')
+    for w_ in W: print('  - ' + w_)
+sys.exit(1 if P else (2 if W else 0))

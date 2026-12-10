@@ -9,9 +9,13 @@
 в аргументах командной строки, в выводе и в журнале мастера его нет.
 
   python3 scripts/adapter_setup.py list                      — что уже подключено к инстансу (только чтение)
+  python3 scripts/adapter_setup.py readiness                 — есть ли агентам чем работать: код, задачи, канал общения (только чтение)
+  python3 scripts/adapter_setup.py note <тип> --base-url https://…   — памятка администратору: что завести в интерфейсе Gina вручную
   python3 scripts/adapter_setup.py types [--all]             — какие системы умеет подключать этот инстанс (только чтение)
   python3 scripts/adapter_setup.py describe <тип>            — поля настройки и вид секрета для типа (только чтение)
   python3 scripts/adapter_setup.py secret-file <тип> <имя>   — создать пустой файл секрета <каталог секретов>/adapters/<имя>.env
+  python3 scripts/adapter_setup.py secret-put <тип> <имя> [<слот>]   — записать в этот файл ключ, который оператор прислал в чат:
+                                   значение передаётся через стандартный ввод, файл при этом не читается и не печатается
   python3 scripts/adapter_setup.py connect <тип> --name "…" --base-url https://… --secret-file <имя> [--alias a]
                                    [--set поле=значение]… [--description "…"] [--dry-run] --confirmed-by "<ответ оператора>"
   python3 scripts/adapter_setup.py check [--id <id> | --name "…"]   — проверить подключения запросом во внешнюю систему
@@ -51,8 +55,16 @@ def core(requests, timeout=120):
         sys.exit(str(e))
 
 
+SOURCE = {'how': 'ядро Gina, изнутри пространства инстанса'}
+
+
 def get(path):
-    return core([{'path': path}])[0]
+    """Чтение: изнутри пода, а без права exec — через внешний API токеном из gina.env."""
+    st, d, how = c.core_get(path)
+    SOURCE['how'] = 'ядро Gina, ' + how
+    if st == 0:
+        sys.exit('ядро Gina не читается: %s. Подключения можно только посмотреть и завести в интерфейсе Gina (wizard/2-connections.md, раздел 2.6).' % d)
+    return st, d
 
 
 def write(method, path, body):
@@ -92,9 +104,18 @@ def slots(t):
     return dict((t.get('config_schema') or {}).get('secret_refs') or {})
 
 
+SECRET_RU = (('an access token', 'токен доступа'), ('a token or username and password', 'токен либо логин и пароль'), ('username and token', 'логин и токен'),
+             ('username and password', 'логин и пароль'), ('a GitVerse access token', 'токен доступа GitVerse'), ('an Azure DevOps Server personal access token', 'персональный токен Azure DevOps Server'),
+             ('token, auth type and organization coordinates', 'токен, вид авторизации и идентификатор организации'), ('kubeconfig, or token/token_file and optional CA data', 'kubeconfig либо токен и, если нужно, сертификат'))
+
+
 def secret_hint(text):
     """Описание секрета из ядра без служебной приставки о форме ссылки."""
-    return re.sub(r'^secret:<uuid>(?:,[^ ]+ or [^ ]+)?\s*(?:containing|with)?\s*', '', str(text)) or str(text)
+    s = re.sub(r'^secret:<uuid>(?:,[^ ]+ or [^ ]+)?\s*(?:containing|with)?\s*', '', str(text)) or str(text)
+    for en, ru in SECRET_RU:
+        if s == en:
+            return '%s (в описании ядра: %s)' % (ru, en)
+    return s
 
 
 def one_call(t):
@@ -112,6 +133,17 @@ def live_instances(type_key=None):
 def usage():
     st, d = get('/api/adapters/binding-usage')
     return d.get('items', []) if st == 200 and isinstance(d, dict) else []
+
+
+def upstreams():
+    """{id подключения: адрес внешней системы} — чтобы оператор мог сверить, та ли это система."""
+    st, d = get('/api/adapters/resources')
+    out = {}
+    for i in (d.get('items', []) if st == 200 and isinstance(d, dict) else []):
+        r = i.get('resources') or {}
+        url = (r.get('config') or {}).get('base_url') or (r.get('config') or {}).get('server_url') or r.get('url')
+        if url: out[i.get('id')] = str(url).rstrip('/')
+    return out
 
 
 def mine():
@@ -134,17 +166,83 @@ def find_instance(a):
 # ---------- чтение ----------
 
 def cmd_list(_):
-    items = live_instances(); use = usage(); own = {x['instance_id'] for x in mine()['items']}
-    print('Подключения инстанса (действующие). Источник: ядро Gina, изнутри пространства инстанса.')
+    items = live_instances(); use = usage(); st = mine(); own = {x['instance_id'] for x in st['items']}; up = upstreams()
+    print('Подключения инстанса (действующие). Источник: %s.' % SOURCE['how'])
     for i in items:
         addrs = [u.get('alias_url') or u.get('url') for u in use if u.get('instance_id') == i['id']]
         print('  %-24s %-42s %-9s %s%s' % (i['type'], i['name'][:42], i['state'], ', '.join(a for a in addrs if a) or 'адреса для агентов нет',
                                            '   [создано мастером]' if i['id'] in own else ''))
-        print('  %-24s id %s' % ('', i['id']))
+        print('  %-24s внешняя система: %s; id %s' % ('', up.get(i['id'], 'адрес не показан ядром'), i['id']))
     kinds = {i['type'] for i in items}
-    print('Хостинг кода: %s. Трекер задач: %s.' % (
+    print('Хостинг кода: %s. Трекер задач: %s. Каналы общения: %s.' % (
         ', '.join(sorted(k for k in kinds if PURPOSE.get(k, '').startswith('хостинг'))) or 'не подключён',
-        ', '.join(sorted(k for k in kinds if PURPOSE.get(k) == 'трекер задач')) or 'не подключён'))
+        ', '.join(sorted(k for k in kinds if PURPOSE.get(k) == 'трекер задач')) or 'не подключён',
+        ', '.join(str(u.get('display_name')) for u in use if u.get('direction') == 'conversation') or 'НЕТ'))
+    if st.get('orphan_secrets'):
+        print('Ключи, оставшиеся в хранилище секретов инстанса после убранных подключений (удаляет только владелец инстанса):')
+        for o in st['orphan_secrets']:
+            print('  %s — от подключения «%s», убрано %s' % (o['ref'], o['name'], o['ts'][:10]))
+
+
+def cmd_readiness(_):
+    """Есть ли у агентов путь к коду, к задачам и канал, по которому люди дают им работу."""
+    items = live_instances(); use = usage(); up = upstreams()
+    bound = {u.get('instance_id') for u in use if u.get('state') == 'active'}
+    code = [i for i in items if PURPOSE.get(i['type'], '').startswith('хостинг') and i['id'] in bound]
+    trk = [i for i in items if PURPOSE.get(i['type']) in ('трекер задач', 'хостинг кода и задачи') and i['id'] in bound]
+    chans = [str(u.get('display_name')) for u in use if u.get('direction') == 'conversation' and u.get('state') == 'active']
+    def line(found):
+        return ', '.join('«%s» (%s, %s; навык агентов: %s)' % (i['name'], i['type'], up.get(i['id'], 'адрес не показан'), BASE_SKILL.get(i['type'], 'НЕТ')) for i in found)
+    reasons, soft = [], []
+    print('Готовность инстанса к работе агентов. Источник: %s.' % SOURCE['how'])
+    print('  код:            %s' % (line(code) or 'НЕ ПОДКЛЮЧЁН'))
+    print('  задачи:         %s' % (line(trk) or 'не подключены'))
+    print('  канал общения:  %s' % (', '.join(chans) or 'НЕТ'))
+    if not code:
+        reasons.append('нет подключения к хостингу кода: читать репозиторий и открывать запросы на слияние агентам нечем')
+    elif not any(i['type'] in BASE_SKILL for i in code):
+        soft.append('к коду подключён %s, но готового навыка для него в пакете нет: агенты увидят только адрес' % ', '.join(sorted({i['type'] for i in code})))
+    if not chans:
+        reasons.append('нет канала общения: людям негде дать агентам задачу и получить ответ, а набора задач из трекера в этой установке нет')
+    if not trk:
+        soft.append('трекер задач не подключён: агенты берут задачу только из текста просьбы и не пишут в трекер')
+    elif not any(i['type'] in BASE_SKILL for i in trk):
+        soft.append('к задачам подключён %s, но готового навыка для него в пакете нет' % ', '.join(sorted({i['type'] for i in trk})))
+    verdict = 'blocked' if reasons else ('limited' if soft else 'ready')
+    print({'ready': 'ИТОГ: агентам есть чем работать.',
+           'limited': 'ИТОГ: работать можно, с ограничениями:',
+           'blocked': 'ИТОГ: АГЕНТАМ НЕЧЕМ РАБОТАТЬ. Методологию поставить можно, но пользы от неё не будет, пока не устранено:'}[verdict])
+    for r in (reasons if verdict == 'blocked' else soft):
+        print('  - ' + r)
+    if verdict == 'blocked' and soft:
+        print('Кроме того (работе не мешает, но ограничивает):')
+        for r in soft:
+            print('  - ' + r)
+    if verdict == 'blocked':
+        print('Скажи это оператору прямо и предложи выбор: остановиться до подключения либо ставить «на вырост» (wizard/2-connections.md, «Завершение шага»).')
+    c.save_state('readiness.json', {'ts': c.now(), 'verdict': verdict, 'blocking': reasons, 'limits': soft, 'channels': chans,
+                                   'code': [{'name': i['name'], 'type': i['type'], 'url': up.get(i['id'])} for i in code],
+                                   'tracker': [{'name': i['name'], 'type': i['type'], 'url': up.get(i['id'])} for i in trk]})
+
+
+def cmd_note(a):
+    """Памятка тому, кто заведёт подключение руками в интерфейсе Gina."""
+    t = type_or_exit(load_types(), a.type); same = live_instances(t['key'])
+    print('ПАМЯТКА АДМИНИСТРАТОРУ ИНСТАНСА GINA (передай оператору текстом; секретов в ней нет)')
+    print('Нужно завести подключение к внешней системе, чтобы агенты ходили в неё через Gina и не видели ключей.')
+    print('  Тип подключения:   %s («%s»)' % (t['key'], t.get('display_name')))
+    print('  Адрес системы:     %s' % (a.base_url or '<адрес назовёт оператор>'))
+    print('  Имя подключения:   любое понятное, например «%s»' % (t.get('display_name') or t['key']).replace(' Outbound', ' API'))
+    print('  Ключ:              %s. Техническая учётная запись, не личная: под ней агенты читают и пишут.' % ('; '.join('%s — %s' % (k, secret_hint(v)) for k, v in slots(t).items()) or 'не нужен'))
+    if 'alias' in fields(t):
+        print('  Короткий адрес:    %s' % ('НЕ задавать — тогда агенты найдут систему по общему адресу типа, на который рассчитаны навыки пакета' if not same else
+                                          'ЗАДАТЬ свой (строчные латинские буквы, цифры, дефис): подключение этого типа уже есть (%s), второе без своего адреса сделает общий адрес неоднозначным'
+                                          % ', '.join('«%s»' % i['name'] for i in same)))
+    if not one_call(t):
+        print('  Настройки привязки: %s — их значения решает оператор.' % ', '.join(t['binding_schema']))
+    print('  Состояние:         включено (active), с привязкой для агентов.')
+    print('Когда готово — скажите агенту мастера: он выполнит adapter_setup.py list и check и увидит подключение.')
+    print('Готовый навык агентов в пакете для этого типа: %s.' % BASE_SKILL.get(t['key'], 'нет — агенты получат только адрес и общее описание'))
 
 
 def cmd_types(a):
@@ -163,7 +261,12 @@ def cmd_types(a):
 
 
 def cmd_describe(a):
-    t = type_or_exit(load_types(), a.type)
+    types = load_types()
+    if a.type not in types and a.type + '-outbound' in types:
+        sys.exit('типа «%s» нет. Есть «%s-outbound» — подключение, через которое агенты ходят в систему. Повтори: describe %s-outbound' % (a.type, a.type, a.type))
+    t = type_or_exit(types, a.type)
+    if a.type + '-outbound' in types:
+        print('ВНИМАНИЕ: «%s» — это ВХОДЯЩИЙ источник (события и очереди), мастер его не создаёт. Чтобы агенты ходили в систему, нужен тип «%s-outbound».\n' % (a.type, a.type))
     print('%s — %s' % (t['key'], t.get('display_name')))
     print('Описание из ядра: %s' % t.get('description'))
     print('Назначение: %s. Готовый навык агентов в пакете: %s.' % (PURPOSE.get(t['key'], 'прочее'), BASE_SKILL.get(t['key'], 'нет')))
@@ -187,6 +290,8 @@ def cmd_secret_file(a):
     t = type_or_exit(load_types(), a.type)
     if not re.match(r'^[a-z0-9][a-z0-9._-]{0,63}$', a.name):
         sys.exit('имя файла: строчные латинские буквы, цифры, точка, дефис, подчёркивание')
+    if a.name + '.env' in c.SECRET_FILES:
+        sys.exit('имя «%s» занято другим файлом каталога секретов (%s.env — доступ самого мастера). Возьми другое, например %s-agents.' % (a.name, a.name, a.name))
     os.makedirs(ADAPTER_SECRETS, mode=0o700, exist_ok=True)
     path = os.path.join(ADAPTER_SECRETS, a.name + '.env')
     if os.path.exists(path):
@@ -199,6 +304,27 @@ def cmd_secret_file(a):
     with os.fdopen(fd, 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n')
     print('создан %s (права 600). Оператор вписывает значение сам; в чат его присылать не нужно.' % path)
+
+
+def cmd_secret_put(a):
+    """Ключ, присланный оператором в чат: значение приходит через стандартный ввод и сразу уходит в файл."""
+    t = type_or_exit(load_types(), a.type); known = slots(t)
+    slot = a.slot or (next(iter(known)) if len(known) == 1 else None)
+    if slot not in known:
+        sys.exit('укажи, какой это ключ: один из %s' % ', '.join(known))
+    value = sys.stdin.read().strip()
+    if not value or '\n' in value:
+        sys.exit('ключ читается из стандартного ввода одной строкой: printf %s "<значение>" | python3 scripts/adapter_setup.py secret-put …')
+    os.makedirs(ADAPTER_SECRETS, mode=0o700, exist_ok=True)
+    path = os.path.join(ADAPTER_SECRETS, a.name + '.env')
+    keep = [l for l in (open(path, encoding='utf-8').read().split('\n') if os.path.exists(path) else []) if l.strip() and not l.startswith(slot + '=') and not l.startswith(slot + '.')]
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(keep + ['%s=%s' % (slot, value)]) + '\n')
+    os.chmod(path, 0o600)
+    print('ключ «%s» записан в %s (права 600); значение не показано.' % (slot, path))
+    print('Скажи оператору: ключ остался в истории переписки — его стоит перевыпустить. После перевыпуска подключение придётся создать заново с новым ключом: '
+          'поменять ключ у существующего подключения мастер не умеет.')
 
 
 # ---------- запись ----------
@@ -292,6 +418,7 @@ def after_create(inst_id, binding_id, t):
         if u.get('instance_id') == inst_id:
             addr = u.get('alias_url') or u.get('url')
     print('Адрес для агентов: %s' % (addr or 'не опубликован (привязки нет)'))
+    print('Внешняя система: %s' % (upstreams().get(inst_id) or 'адрес ядром не показан'))
     info = {'address': addr}
     rc = 0
     if hs == 200 and isinstance(hc, dict):
@@ -333,6 +460,9 @@ def cmd_connect(a):
         sys.exit('типу %s нужен секрет (%s): укажи --secret-file <имя>. Создать пустой файл: python3 scripts/adapter_setup.py secret-file %s <имя>'
                  % (t['key'], ', '.join(slots(t)), t['key']))
     secrets, spath = read_secret_file(a.secret_file, t) if slots(t) else ({}, None)
+    up = upstreams(); twin = [i['name'] for i in same if up.get(i['id']) and cfg.get('base_url') and up[i['id']] == str(cfg['base_url']).rstrip('/')]
+    if twin:
+        print('ВНИМАНИЕ: к этому же адресу (%s) уже есть подключение %s. Второе нужно, только если у него другая учётная запись с другими правами — уточни у оператора, зачем оно.' % (cfg['base_url'], ', '.join('«%s»' % n for n in twin)))
     body = {'type_key': t['key'], 'name': a.name, 'description': a.description or '', 'config': cfg, 'secrets': secrets}
     print('Будет создано подключение:')
     print('  тип:      %s (%s)' % (t['key'], t.get('display_name')))
@@ -347,14 +477,17 @@ def cmd_connect(a):
         sys.exit('нужно согласие оператора на создание этого подключения: --confirmed-by "<его ответ>"')
     st, d = write('POST', '/api/adapters/connect', {})
     if st == 404:
-        sys.exit('ядро этого инстанса не поддерживает создание подключения одним запросом (/api/adapters/connect → 404). Ничего не создано. '
-                 'Подключение нужно настроить в интерфейсе Gina.')
+        sys.exit('ядро этого инстанса не поддерживает создание подключения одним запросом (/api/adapters/connect → 404). Ничего не создано.\n'
+                 'Обходных путей нет: в базу инстанса и в под мимо этого вызова мастер не пишет никогда, даже по просьбе оператора.\n'
+                 'Подключение заводится в интерфейсе Gina. Памятка для того, кто это сделает: python3 scripts/adapter_setup.py note %s --base-url %s\n'
+                 'Файл ключа %s на этой машине остался: он пригодится оператору при ручной настройке; не нужен — пусть оператор его удалит.'
+                 % (t['key'], cfg.get('base_url', '<адрес>'), spath or '(не создавался)'))
     if st in (401, 403):
         sys.exit('ядро не принимает вызов изнутри пода без токена владельца (HTTP %s). Ничего не создано. Подключение нужно настроить в интерфейсе Gina.' % st)
-    c.confirm('создание подключения «%s» (%s) к %s' % (a.name, t['key'], cfg.get('base_url', '—')), a.confirmed_by)
     st, d = write('POST', '/api/adapters/connect', body)
     if st != 201 or not isinstance(d, dict) or not d.get('instance_id'):
         sys.exit('Ядро отклонило: HTTP %s %s\nНичего не создано: при отказе ядро само отзывает секрет, который успело сохранить.' % (st, err_text(d)))
+    c.confirm('создание подключения «%s» (%s) к %s' % (a.name, t['key'], cfg.get('base_url', '—')), a.confirmed_by)
     print('Подключение создано: id %s, привязка %s' % (d['instance_id'], d.get('binding_id') or 'нет'))
     rc, info = after_create(d['instance_id'], d.get('binding_id'), t)
     s = mine(); s['items'].append({'instance_id': d['instance_id'], 'binding_id': d.get('binding_id'), 'type': t['key'], 'name': a.name,
@@ -394,7 +527,6 @@ def cmd_remove(a):
     st, d = get('/api/adapters/instances/%s' % i['id'])
     if st != 200 or not isinstance(d, dict):
         sys.exit('подключение не читается: HTTP %s %s' % (st, err_text(d)))
-    c.confirm('архивация подключения «%s» (%s)' % (i['name'], i['type']), a.confirmed_by)
     for b in d.get('bindings', []):
         if b.get('state') == 'archived':
             continue
@@ -404,16 +536,24 @@ def cmd_remove(a):
     st3, d3 = write('DELETE', '/api/adapters/instances/%s' % i['id'], {'expected_version': d['version']})
     if st3 != 200:
         sys.exit('подключение не архивировано: HTTP %s %s' % (st3, err_text(d3)))
-    s = mine(); s['items'] = [x for x in s['items'] if x['instance_id'] != i['id']]; c.save_state(STATE_FILE, s)
+    c.confirm('архивация подключения «%s» (%s)' % (i['name'], i['type']), a.confirmed_by)
+    s = mine(); s['items'] = [x for x in s['items'] if x['instance_id'] != i['id']]
+    if own:
+        for ref in (d.get('secret_refs') or {}).values():
+            s.setdefault('orphan_secrets', []).append({'ref': ref, 'name': i['name'], 'ts': c.now()})
+    c.save_state(STATE_FILE, s)
     print('Подключение «%s» переведено в архив: адрес для агентов снят, из списка действующих оно исчезло.' % i['name'])
     refs = ', '.join((d.get('secret_refs') or {}).values())
     if refs:
-        print('Секрет остался в хранилище секретов инстанса (%s). Удалить его может владелец инстанса; мастер этого не делает.' % refs)
+        print('Ключ остался в хранилище секретов инстанса (%s). Удалить его может только владелец инстанса; мастер этого не делает. '
+              'Он записан в журнал и будет назван в итоге установки.' % refs)
 
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(); sub = ap.add_subparsers(dest='cmd', required=True)
-    sub.add_parser('list')
+    sub.add_parser('list'); sub.add_parser('readiness')
+    p = sub.add_parser('note'); p.add_argument('type'); p.add_argument('--base-url')
+    p = sub.add_parser('secret-put'); p.add_argument('type'); p.add_argument('name'); p.add_argument('slot', nargs='?')
     p = sub.add_parser('types'); p.add_argument('--all', action='store_true')
     sub.add_parser('describe').add_argument('type')
     p = sub.add_parser('secret-file'); p.add_argument('type'); p.add_argument('name')
@@ -423,5 +563,5 @@ if __name__ == '__main__':
     p = sub.add_parser('check'); p.add_argument('--id'); p.add_argument('--name')
     p = sub.add_parser('remove'); p.add_argument('--id'); p.add_argument('--name'); p.add_argument('--foreign', action='store_true'); p.add_argument('--confirmed-by')
     a = ap.parse_args()
-    {'list': cmd_list, 'types': cmd_types, 'describe': cmd_describe, 'secret-file': cmd_secret_file,
+    {'list': cmd_list, 'readiness': cmd_readiness, 'note': cmd_note, 'secret-put': cmd_secret_put, 'types': cmd_types, 'describe': cmd_describe, 'secret-file': cmd_secret_file,
      'connect': cmd_connect, 'check': cmd_check, 'remove': cmd_remove}[a.cmd](a)

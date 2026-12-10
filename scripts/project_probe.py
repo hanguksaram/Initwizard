@@ -9,7 +9,12 @@
   python3 scripts/project_probe.py env           — среда исполнения: пределы и инструменты пода исполнителя
   python3 scripts/project_probe.py stands        — стенды продукта: ответ адресов, поды в пространствах стендов
   python3 scripts/project_probe.py ui [--where local|pod] [--no-login]  — обход интерфейса продукта браузером без окна
+  python3 scripts/project_probe.py routes        — файлы маршрутов интерфейса в коде (для карты разделов, когда вживую пройти нельзя)
   python3 scripts/project_probe.py show          — что уже собрано
+
+Сколько примерно запросов делает команда (назови оператору перед согласием): repos — около 6 на репозиторий; ci — 2–3 на репозиторий;
+conventions — список файлов репозитория и до 30 файлов правил на репозиторий; routes — список файлов и до 6 файлов на репозиторий;
+tracker — 5; env — один вызов на под исполнителя; stands — по одному на адрес; ui — до 20 страниц на адрес.
 
 Откуда читается код: через прокси Gina из пода ядра (тем же путём, что агенты; нужно право exec) либо, если так не
 получилось, напрямую токеном из gitlab.env. Источник записывается в факты.
@@ -152,6 +157,9 @@ def cmd_ci(_):
         if bad:
             st, jobs, _ = code.one('/projects/%s/pipelines/%s/jobs?per_page=50' % (pid, bad['id']))
             item['last_failed'] = {'pipeline': bad['id'], 'jobs': [{'name': j['name'], 'stage': j['stage'], 'status': j['status'], 'failure_reason': j.get('failure_reason')} for j in (jobs if st == 200 and isinstance(jobs, list) else [])][:30]}
+        refs = {p['ref'] for p in item['pipelines'] if not str(p['ref']).startswith(('refs/', 'v'))}
+        if refs and r['default_branch'] not in refs:
+            item['branch_mismatch'] = 'последние сборки шли на ветках %s, а основная ветка репозитория — %s' % (', '.join(sorted(refs)), r['default_branch'])
         res.append(item)
     save('ci', res, code.note)
     print('Сборки по %d репозиториям. Источник: %s' % (len(res), code.note))
@@ -160,6 +168,8 @@ def cmd_ci(_):
         why = sorted({j['failure_reason'] for j in (i.get('last_failed') or {}).get('jobs', []) if j.get('failure_reason')})
         print('  %-40s CI %-3s последняя сборка: %-28s %s' % (i['path'][-40:], 'да' if i['has_ci'] else 'нет',
               ('%s от %s (%s)' % (last['status'], last['created'][:10], last['ref'])) if last else 'сборок не было', ('причины отказов: ' + ', '.join(why)) if why else ''))
+        if i.get('branch_mismatch'):
+            print('  %-40s НЕСТЫКОВКА: %s — запиши как есть, причину не додумывай' % ('', i['branch_mismatch']))
 
 
 def cmd_conventions(_):
@@ -186,13 +196,17 @@ def cmd_conventions(_):
         res.append({'path': r['path'], 'files_total': len(files), 'test_files': sum(1 for f in files if TEST_RX.search(f)), 'convention_files': saved,
                     'convention_files_not_read': [f for f in found if f not in saved],
                     'top_dirs': sorted({f.split('/')[0] for f in files if '/' in f})[:25],
-                    'commit_titles': [x['title'][:100] for x in (commits if st == 200 and isinstance(commits, list) else [])]})
+                    'commit_titles': [x['title'][:100] for x in (commits if st == 200 and isinstance(commits, list) else [])],
+                    'commit_authors': sorted({x.get('author_name') for x in (commits if st == 200 and isinstance(commits, list) else []) if x.get('author_name')})[:8],
+                    'codeowners': [f for f in saved if f.rsplit('/', 1)[-1] == 'CODEOWNERS']})
     save('conventions', res, code.note)
     print('Правила кода по %d репозиториям. Источник: %s' % (len(res), code.note))
     for i in res:
         print('  %-40s файлов %-5s тестовых %-4s правила: %s' % (i['path'][-40:], i['files_total'], i['test_files'], ', '.join(i['convention_files']) or 'не найдены'))
         if i['convention_files_not_read']:
             print('  %-40s НЕ прочитано (сверх предела 30 файлов или отказ чтения): %s' % ('', ', '.join(i['convention_files_not_read'][:12]) + (' и ещё %d' % (len(i['convention_files_not_read']) - 12) if len(i['convention_files_not_read']) > 12 else '')))
+    own = [i['path'].rsplit('/', 1)[-1] for i in res if i.get('codeowners')]
+    print('Владельцы файлов (CODEOWNERS): %s.' % (('есть в ' + ', '.join(own) + ' — по ним выбирается ревьюер-человек; спроси команду, кто ревьюер там, где владельцев нет') if own else 'не найдены'))
     print('Содержимое прочитанных файлов правил (первые 8 КБ каждого): state/project/conventions/<путь репозитория, где «/» заменён на «__»>/ — читай их перед составлением навыка.')
 
 
@@ -200,7 +214,7 @@ def cmd_detect(_):
     try:
         st, d, _ = c.proxy_fetch(['/api/adapters/binding-usage'])['/api/adapters/binding-usage']; source = 'изнутри пространства инстанса'
     except Exception as e:
-        gi = c.Gina(); st, d = gi.call('GET', '/api/adapters/binding-usage'); source = 'через внешний API (изнутри не получилось: %s)' % str(e)[:80]
+        gi = c.Gina(); st, d = gi.call('GET', '/api/adapters/binding-usage'); source = 'через внешний API (изнутри пода не получилось: нет права exec или под недоступен)'
     if st != 200 or not isinstance(d, dict):
         sys.exit('список подключений инстанса не читается: HTTP %s' % st)
     items = d.get('items') or []
@@ -213,6 +227,9 @@ def cmd_detect(_):
     print('GitLab через прокси: %s. Jira через прокси: %s. Каналы общения: %s.' % (
         'есть' if 'gitlab' in aliases else 'НЕТ', 'есть' if 'jira' in aliases else 'НЕТ', ', '.join(str(x['name']) for x in out if x['direction'] == 'conversation') or 'нет'))
     print('Запиши признаки: python3 scripts/wizard_state.py feature gitlab on|off "<основание>" и то же для jira.')
+    chans = [str(x['name']) for x in out if x['direction'] == 'conversation' and x['state'] == 'active']
+    print('Канал, подключённый к инстансу, запиши как есть: python3 scripts/wizard_state.py set instance_channel "%s" — и спроси оператора, тот ли это канал, где пишет команда.'
+          % (', '.join(chans) or 'не подключён'))
 
 
 def cmd_tracker(_):
@@ -254,15 +271,27 @@ def cmd_env(_):
             continue
         cont = p['spec']['containers'][0]; lim = (cont.get('resources') or {}).get('limits') or {}
         item = {'pod': name, 'container': cont['name'], 'memory_limit': lim.get('memory'), 'cpu_limit': lim.get('cpu'), 'tools': None}
+        ci_words = sorted({re.split(r'[\s/]', cm.strip())[0] for x in (facts().get('ci') or {}).get('data') or [] for cm in x.get('commands') or []
+                           if re.match(r'^[a-z][a-z0-9_.-]{1,24}(\s|$)', cm.strip())} - {'bash', 'sh', 'cd', 'echo', 'export'})
         cmd = 'for t in %s; do command -v $t >/dev/null 2>&1 && echo "+$t" || echo "-$t"; done; (node -v; python3 -V; java -version 2>&1 | head -1; go version; php -v | head -1) 2>/dev/null; python3 -c "import playwright; print(\\"+playwright\\")" 2>/dev/null' % ' '.join(TOOLS)
         rc2, o, e = c.kubectl(['exec', name, '-c', cont['name'], '--', 'sh', '-c', cmd], timeout=60)
         if rc2 == 0:
             lines = o.split('\n')
             item['tools'] = {'есть': [l[1:] for l in lines if l.startswith('+')], 'нет': [l[1:] for l in lines if l.startswith('-')]}
             item['versions'] = [l for l in lines if l and l[0] not in '+-'][:6]
+            if ci_words:
+                rc3, o3, _ = c.kubectl(['exec', name, '-c', cont['name'], '--', 'sh', '-c',
+                                        'for t in %s; do command -v $t >/dev/null 2>&1 && echo "+$t" || echo "-$t"; done' % ' '.join(ci_words)], timeout=60)
+                if rc3 == 0:
+                    item['ci_tools'] = {'есть': [l[1:] for l in o3.split('\n') if l.startswith('+')], 'нет': [l[1:] for l in o3.split('\n') if l.startswith('-')]}
         else:
             item['tools_note'] = 'состав инструментов не прочитан (нет права exec): %s' % (e or o).strip()[:80]
         res.append(item)
+    for item in res:
+        if item.get('ci_tools'):
+            print('%s — инструменты, которыми проверяет CI репозиториев: есть %s; НЕТ %s' % (item['pod'], ', '.join(item['ci_tools']['есть']) or '—', ', '.join(item['ci_tools']['нет']) or '—'))
+    if not (facts().get('ci') or {}).get('data'):
+        print('Команды CI не собраны (исследование сборок не проводилось) — какие инструменты нужны проверкам проекта, по этому выводу не видно.')
     save('env', res, 'kubectl, пространство инстанса')
     for i in res:
         print('%s: память %s, процессор %s' % (i['pod'], i['memory_limit'] or 'без лимита', i['cpu_limit'] or 'без лимита'))
@@ -314,6 +343,8 @@ with sync_playwright() as p:
             rec["status"] = r.status if r else None; rec["landed"] = pg.url.split("?")[0]; rec["first"] = snap(pg)
             has_pw = pg.locator("input[type=password]").count() > 0
             rec["login_form"] = has_pw; rec["logged_in"] = False
+            words = (pg.url + " " + pg.title() + " " + " ".join(rec["first"].get("headings") or []) + " " + " ".join(rec["first"].get("buttons") or [])).lower()
+            rec["login_portal"] = (not has_pw) and (urlsplit(pg.url).netloc != urlsplit(start).netloc or any(w in words for w in ("sso", "login", "signin", "sign in", "log in", "auth", "вход", "войти")))
             if has_pw and cfg.get("user"):
                 pg.locator("input[type=text],input[type=email],input[name=username],input:not([type])").first.fill(cfg["user"])
                 pg.locator("input[type=password]").first.fill(cfg["password"])
@@ -363,7 +394,7 @@ def cmd_ui(a):
         sys.exit('обход не выполнен (%s): %s' % (where, (err or out).strip()[-300:]))
     data = json.loads(out.split('@@UI@@', 1)[1])
     os.makedirs(OUT, exist_ok=True); c.save_state(os.path.join('project', 'ui.json'), data)
-    save('ui', [{'start': d.get('start'), 'status': d.get('status'), 'landed': d.get('landed'), 'login_form': d.get('login_form'), 'logged_in': d.get('logged_in'),
+    save('ui', [{'start': d.get('start'), 'status': d.get('status'), 'landed': d.get('landed'), 'login_form': d.get('login_form'), 'login_portal': d.get('login_portal'), 'logged_in': d.get('logged_in'),
                  'nav_links': len(d.get('nav') or []), 'pages_visited': len(d.get('pages') or []), 'error': d.get('error')} for d in data],
          'headless-браузер, %s; учётная запись %s' % ('на машине мастера' if where == 'local' else 'в поде исполнителя', 'использована' if cred.get('UI_USER') else 'не задана'))
     for d in data:
@@ -371,10 +402,45 @@ def cmd_ui(a):
         if d.get('error'):
             print('  ошибка: %s' % d['error']); continue
         print('  страница входа: %s; вход выполнен: %s; ссылок навигации: %d; страниц пройдено: %d' % (
-            'да' if d.get('login_form') else 'нет', 'да' if d.get('logged_in') else 'нет', len(d.get('nav') or []), len(d.get('pages') or [])))
+            'да' if d.get('login_form') else ('да — портал входа без поля пароля на первой странице: войти под учётной записью мастер не умеет' if d.get('login_portal') else 'нет'), 'да' if d.get('logged_in') else 'нет', len(d.get('nav') or []), len(d.get('pages') or [])))
         for pg in (d.get('pages') or [])[:8]:
             print('    %-40s %s' % (str(pg.get('url', ''))[-40:], '; '.join(pg.get('headings') or [])[:80]))
     print('Полный результат: state/project/ui.json. Обход только открывает ссылки: формы не отправляет, кнопки не нажимает.')
+
+
+ROUTE_RX = re.compile(r'(^|/)(routes?|router|routing|urls|navigation|nav|menu|sidebar)(\.config)?\.(tsx?|jsx?|vue|py|rb|php)$|(^|/)app/(.+/)?page\.(tsx|jsx)$', re.I)
+
+
+def cmd_routes(_):
+    """Файлы, по которым можно вывести карту разделов интерфейса, когда пройти его вживую нельзя."""
+    code = Code(); base = os.path.join(OUT, 'routes'); res = []
+    for r in repos_or_exit():
+        pid, br = r['id'], r['default_branch']; files = []; page = '1'
+        while page and len(files) < 3000:
+            st, t, h = code.one('/projects/%s/repository/tree?recursive=true&per_page=100&page=%s&ref=%s' % (pid, page, q(br)))
+            if st != 200 or not isinstance(t, list) or not t:
+                break
+            files += [x['path'] for x in t if x['type'] == 'blob' and not SKIP_DIRS.search(x['path'])]
+            page = (h or {}).get('next') or (str(int(page) + 1) if len(t) == 100 and code.mode == 'direct' else '')
+        found = sorted([f for f in files if ROUTE_RX.search(f)], key=lambda f: (f.count('/'), f))
+        saved = []
+        if found:
+            got = code.many(['/projects/%s/repository/files/%s/raw?ref=%s' % (pid, q(f), q(br)) for f in found[:6]])
+            for f in found[:6]:
+                st, body, _ = got['/projects/%s/repository/files/%s/raw?ref=%s' % (pid, q(f), q(br))]
+                if st == 200 and isinstance(body, str):
+                    d = os.path.join(base, r['path'].replace('/', '__')); os.makedirs(d, exist_ok=True)
+                    open(os.path.join(d, f.replace('/', '__')), 'w', encoding='utf-8').write(body[:8000]); saved.append(f)
+        res.append({'path': r['path'], 'route_files': saved, 'not_read': [f for f in found if f not in saved]})
+    save('routes', res, code.note)
+    print('Файлы маршрутов интерфейса. Источник: %s' % code.note)
+    for i in res:
+        if i['route_files'] or i['not_read']:
+            print('  %-40s %s%s' % (i['path'][-40:], ', '.join(i['route_files']) or '—', ('; НЕ прочитано: ' + ', '.join(i['not_read'][:6])) if i['not_read'] else ''))
+    if not any(i['route_files'] for i in res):
+        print('  не найдены ни в одном репозитории — карту разделов из кода вывести нечем; не составляй её по названиям каталогов.')
+    else:
+        print('Содержимое (первые 8 КБ каждого): state/project/routes/<путь репозитория, где «/» заменён на «__»>/. Карту, выведенную из них, помечай «выведено из кода, вживую не пройдено».')
 
 
 def cmd_show(_):
@@ -389,9 +455,9 @@ def cmd_show(_):
 if __name__ == '__main__':
     import argparse
     ap = argparse.ArgumentParser(); sub = ap.add_subparsers(dest='cmd', required=True)
-    for n in ('detect', 'repos', 'ci', 'conventions', 'tracker', 'env', 'stands', 'show'):
+    for n in ('detect', 'repos', 'ci', 'conventions', 'tracker', 'env', 'stands', 'routes', 'show'):
         sub.add_parser(n)
     pu = sub.add_parser('ui'); pu.add_argument('--where', default='auto', choices=['auto', 'local', 'pod']); pu.add_argument('--no-login', action='store_true', help='не входить, даже если в ui.env есть учётная запись')
     a = ap.parse_args()
     {'detect': cmd_detect, 'repos': cmd_repos, 'ci': cmd_ci, 'conventions': cmd_conventions, 'tracker': cmd_tracker, 'env': cmd_env, 'stands': cmd_stands,
-     'ui': cmd_ui, 'show': cmd_show}[a.cmd](a)
+     'ui': cmd_ui, 'routes': cmd_routes, 'show': cmd_show}[a.cmd](a)

@@ -75,7 +75,6 @@ def cmd_create(a):
     have = find(gi, d['name'])
     if have:
         remember(have); print('регламент уже существует — создание пропущено'); describe(have); return
-    c.confirm('создание регламента «%s» выключенным' % d['name'], a.confirmed_by)
     body = {
         'name': d['name'], 'mission': tpl('mission.md'), 'poll_script': tpl('poll-script.js'), 'state': 'paused',
         'policy': d.get('policy') or {}, 'min_interval_seconds': d['min_interval_seconds'], 'max_interval_seconds': d['max_interval_seconds'],
@@ -94,8 +93,10 @@ def cmd_create(a):
     if not auto:
         sys.exit('ответ получен (HTTP %s), но регламент по названию не найден — СТОП, покажи оператору интерфейс Gina' % st)
     remember(auto, created_confirmed_by=a.confirmed_by)
+    c.confirm('создание регламента «%s» выключенным' % d['name'], a.confirmed_by)
     if auto.get('state') not in OFF:
         print('ВНИМАНИЕ: ядро создало регламент в состоянии «%s», а не выключенным. Выключаю.' % auto.get('state'))
+        c.note_decision(4, 'ядро создало регламент «%s» сразу включённым; мастер выключил его сам, не спрашивая: оператор соглашался на создание выключенным' % d['name'])
         st, r = gi.call('POST', '/api/automations/%s/pause' % auto['id'], {'reason': 'мастер установки: регламент должен быть создан выключенным', 'idempotency_key': 'gina-poc:build-watch:pause-after-create'})
         auto = find(gi, d['name']); remember(auto)
         if auto.get('state') not in OFF:
@@ -110,12 +111,12 @@ def set_state(a, verb):
     gi = c.Gina(); d = json.loads(tpl('automation.json')); auto = find(gi, d['name'])
     if not auto:
         sys.exit('регламента нет — сначала create')
-    c.confirm('%s регламента «%s»' % ('включение' if verb == 'arm' else 'выключение', d['name']), a.confirmed_by)
     st, r = gi.call('POST', '/api/automations/%s/%s' % (auto['id'], verb),
                     {'reason': 'мастер установки POC, по согласию оператора', 'idempotency_key': 'gina-poc:build-watch:%s:%d' % (verb, int(time.time()))})
     if st != 200:
-        sys.exit('Ядро отклонило: HTTP %s %s\nЕсли оно требует сначала один успешный ручной прогон — попроси оператора нажать «Прогнать сейчас» у регламента в '
+        sys.exit('Ядро отклонило: HTTP %s %s\nНичего не изменено, согласие в журнал не записано.\nЕсли оно требует сначала один успешный ручной прогон — попроси оператора нажать «Прогнать сейчас» у регламента в '
                  'интерфейсе Gina (заявок нет, прогон должен завершиться штатно), затем повтори команду.' % (st, json.dumps(r, ensure_ascii=False)[:600]))
+    c.confirm('%s регламента «%s»' % ('включение' if verb == 'arm' else 'выключение', d['name']), a.confirmed_by)
     auto = find(gi, d['name']); remember(auto, **{verb + '_confirmed_by': a.confirmed_by}); describe(auto)
     want = 'armed' if verb == 'arm' else 'paused'
     if auto.get('state') != want:

@@ -84,8 +84,20 @@ def check_gina():
         add('Gina', 'токен владельца', 'FAIL', 'GET /api/prompt-source → %s; это не токен владельца инстанса или он не действует' % st)
         return
     cfg, status = ps.get('config') or {}, ps.get('status') or {}
-    add('Gina', 'токен владельца', 'OK', 'действует')
     mode = cfg.get('mode')
+    # Чтение доступно и персональному токену. Отличить его можно только вызовом, который разрешён одному владельцу:
+    # предпросмотр ветки, которую инстанс читает сейчас. Предпросмотр ничего не применяет.
+    kind, note = 'unknown', 'читает настройки; предпросмотр не проверялся (инстанс не в режиме git — проверка будет на шаге 4)'
+    if mode == 'git' and cfg.get('project') and cfg.get('branch'):
+        st2, pv = g.call('POST', '/api/prompt-source/preview', {'instance_id': cfg.get('instance_id'), 'project': cfg['project'], 'branch': cfg['branch']}, timeout=180)
+        if c.personal_token_refusal(st2, pv):
+            kind, note = 'personal', ('это ПЕРСОНАЛЬНЫЙ токен, а не токен владельца: читать настройки им можно, а предпросмотр ветки и переключение инстанса ядро отклоняет. '
+                                      'Шаг 4 с ним не пройти — см. HANDOFF.md, «Персональный токен API Gina»')
+        elif st2 == 200 and isinstance(pv, dict):
+            kind, note = 'owner', 'действует; предпросмотр ветки разрешён'
+        else:
+            note = 'читает настройки; предпросмотр текущей ветки ответил HTTP %s — права на шаг 4 не подтверждены' % st2
+    add('Gina', 'токен владельца', {'owner': 'OK', 'personal': 'WARN', 'unknown': 'WARN'}[kind], note)
     add('Gina', 'источник промптов', 'OK' if mode == 'git' else 'WARN',
         'инстанс читает репозиторий %s, ветку %s (режим %s, состояние %s)' % (cfg.get('project'), cfg.get('branch'), mode, status.get('state'))
         + ('' if mode == 'git' else ' — режим не git: методология из Git не применяется, переключение на ветку POC включит режим git'))
@@ -93,7 +105,7 @@ def check_gina():
     if s.get('methodology_project') and (cfg.get('project') or '').strip('/') != s['methodology_project'].strip('/'):
         add('Gina', 'репозиторий инстанса и репозиторий мастера', 'WARN', 'инстанс читает %s, а мастеру задан %s — при переключении инстанс сменит и репозиторий; '
             'убедись у оператора, что это намеренно' % (cfg.get('project'), s['methodology_project']))
-    c.save_state('prompt_source.json', {'config': cfg, 'status': {k: status.get(k) for k in ('state', 'sha', 'synced_at', 'error')}})
+    c.save_state('prompt_source.json', {'config': cfg, 'status': {k: status.get(k) for k in ('state', 'sha', 'synced_at', 'error')}, 'token_kind': kind})
 
 
 def check_k8s():
@@ -101,18 +113,22 @@ def check_k8s():
         return
     rc, out, err = c.kubectl(['get', 'pods', '-o', 'json'])
     if rc != 0:
-        add('k8s', 'чтение подов', 'FAIL', (err or out).strip()[:200])
+        msg = (err or out).strip()[:200]
+        add('k8s', 'чтение подов', 'FAIL', msg + (' — либо у доступа нет прав на это пространство, либо имя пространства неверное: сверь K8S_NAMESPACE с оператором' if 'orbidden' in msg or 'not found' in msg.lower() else ''))
         return
     pods = json.loads(out)['items']
     names = [p['metadata']['name'] for p in pods]
     add('k8s', 'чтение подов', 'OK', 'подов: %d (%s)' % (len(names), ', '.join(names)[:120]))
     for what, args, need in (('чтение логов', ['auth', 'can-i', 'get', 'pods/log'], 'FAIL'),
-                             ('exec в поды (счётчик операций jcode, прокси Gina)', ['auth', 'can-i', 'create', 'pods/exec'], 'WARN'),
+                             ('exec в поды', ['auth', 'can-i', 'create', 'pods/exec'], 'WARN'),
                              ('события', ['auth', 'can-i', 'list', 'events'], 'MISS')):
         rc, out, _ = c.kubectl(args)
-        add('k8s', what, 'OK' if out.strip() == 'yes' else need, out.strip() or 'нет ответа')
-    if not any(n.startswith('gina-evd') for n in names):
-        add('k8s', 'под ядра Gina (gina-evd)', 'FAIL', 'в пространстве нет пода gina-evd — это не пространство инстанса Gina; проверь K8S_NAMESPACE')
+        ok = out.strip() == 'yes'
+        add('k8s', what, 'OK' if ok else need, ('есть' if ok else 'НЕТ') + {'exec в поды': '' if ok else ': подключения на шаге 2 мастер создать не сможет, прокси и счётчик операций не проверит'}.get(what, ''))
+    core_pod = any(n.startswith('gina-evd') for n in names)
+    add('k8s', 'под ядра Gina (gina-evd)', 'OK' if core_pod else 'FAIL', 'есть' if core_pod else 'в пространстве нет пода gina-evd — это не пространство инстанса Gina; проверь K8S_NAMESPACE')
+    env = c.load_env('k8s.env')
+    w = c.wizard(); w['settings']['k8s_namespace'] = env.get('K8S_NAMESPACE'); c.save_state(c.WIZARD, w)   # несекретное: чтобы имя было в журнале
 
 
 def check_optional():
@@ -146,7 +162,8 @@ def check_optional():
         add('уведомления', 'Telegram', 'OK' if ok and n.get('TELEGRAM_CHAT_ID') else 'WARN',
             ('бот @%s' % d['result'].get('username')) if ok else 'getMe → %s' % st)
     elif kind == 'mattermost':
-        add('уведомления', 'Mattermost webhook', 'OK' if n.get('MATTERMOST_WEBHOOK_URL') else 'WARN', 'проверяется тестовым сообщением на шаге 4')
+        t_ = (c.load_state('watcher.json', {}) or {}).get('notify_test')
+        add('уведомления', 'Mattermost webhook', 'WARN' if not n.get('MATTERMOST_WEBHOOK_URL') or (t_ and not t_.get('ok')) else 'OK', notify_note())
     else:
         add('уведомления', 'канал', 'MISS', 'не задан: тревоги будут только в файлах и в сессии агента')
     j = c.load_env('jira.env'); key = c.settings().get('tracker_project')
@@ -159,6 +176,13 @@ def check_optional():
     u = c.load_env('ui.env')
     add('интерфейс', 'тестовая учётная запись', 'OK' if u.get('UI_USER') and u.get('UI_PASSWORD') else 'MISS',
         'задана' if u.get('UI_USER') and u.get('UI_PASSWORD') else 'не задана: обход интерфейса продукта на шаге 3 дойдёт только до страницы входа')
+
+
+def notify_note():
+    t = (c.load_state('watcher.json', {}) or {}).get('notify_test')
+    if not t:
+        return 'адрес задан; доставка не проверялась — проверяется тестовым сообщением на шаге 5'
+    return 'тестовое сообщение %s: %s' % (str(t.get('ts'))[:16], 'доставлено' if t.get('ok') else 'НЕ доставлено (%s)' % t.get('detail'))
 
 
 def main():
@@ -181,7 +205,7 @@ def main():
         print(json.dumps(R, ensure_ascii=False, indent=1))
     else:
         for r in R:
-            print('%-5s %-12s %-46s %s' % (r['status'], r['group'], r['check'][:46], r['note']))
+            print('%-5s %-12s %-46s %s' % (r['status'], r['group'], r['check'][:60], r['note']))
     sys.exit(1 if any(r['status'] == 'FAIL' for r in R) else 0)
 
 

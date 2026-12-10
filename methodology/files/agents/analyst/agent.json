@@ -15,6 +15,7 @@
     "gitlab",
     "jira",
     "team-communication",
+    "code-conventions",
     "product-ui"
   ]
 }

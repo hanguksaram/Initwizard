@@ -80,6 +80,18 @@ for x in (c.load_state('adapters.json', {'items': []}) or {}).get('items', []):
         add('подключения', x['name'], 'OK' if hc.get('status') == 'healthy' else 'FAIL' if hc.get('status') == 'unhealthy' else 'WARN',
             '%s (%s), проверено %s; адрес для агентов: %s' % (hc.get('status'), hc.get('message'), str(hc.get('checked_at'))[:16], x.get('address')))
 
+# 3б. есть ли агентам чем работать (код, задачи, канал общения)
+rd = c.load_state('readiness.json')
+if rd:
+    for x in rd.get('blocking') or []:
+        add('готовность', 'агентам есть чем работать', 'FAIL', x)
+    for x in rd.get('limits') or []:
+        add('готовность', 'ограничение', 'WARN', x)
+    if not rd.get('blocking') and not rd.get('limits'):
+        add('готовность', 'агентам есть чем работать', 'OK', 'код, задачи и канал общения подключены (снято %s)' % str(rd.get('ts'))[:16])
+else:
+    add('готовность', 'агентам есть чем работать', 'WARN', 'не проверялось — python3 scripts/adapter_setup.py readiness')
+
 # 4. какую ветку читает инстанс
 is_live = False
 try:
@@ -100,6 +112,7 @@ except SystemExit as e:
 
 # 5. элементы POC: ветка и каталог
 manifest = json.load(open(os.path.join(c.PACK, 'methodology', 'ROLLOUT.json'), encoding='utf-8'))
+manifest['items'] = manifest['items'] + (c.load_state('rollout_extra.json', {'items': []}) or {'items': []})['items']   # перенесённое с инстанса
 rollout = (c.load_state('rollout.json', {'items': {}}))['items']
 skills, agents = (inside.get('skills') or {}).get('names'), (inside.get('agents') or {}).get('names')
 if skills is None or agents is None:        # запасной путь — внешний API с токеном владельца
@@ -165,8 +178,8 @@ if os.path.exists(sp):
     add('сторож инстанса', 'последний запуск', 'OK', '%s UTC (%.0f мин назад), открытых тревог: %d, ждёт отправки: %d' % (last[:16], age_min(last), len(s.get('open') or {}), len(s.get('outbox') or [])))
     limit = (int(plan.get('interval_minutes') or 60)) * 2
     if not plan.get('schedule'):
-        add('сторож инстанса', 'расписание', 'MISS', 'расписание ещё не установлено (шаг 8)')
-    elif not cron:
+        add('сторож инстанса', 'расписание', 'MISS', 'расписание не установлено%s' % ((': ' + plan['schedule_note']) if plan.get('schedule_note') else ' (шаг 8)'))
+    elif not cron or (plan.get('schedule_installed_at') and cron[:19] <= plan['schedule_installed_at'][:19]):
         add('сторож инстанса', 'расписание', 'WARN', 'установлено («%s»), но по расписанию сторож ещё ни разу не запускался — проверь после первого срабатывания' % plan['schedule'][:60])
     else:
         add('сторож инстанса', 'расписание', 'OK' if age_min(cron) < limit else 'FAIL', 'последний запуск по расписанию %s UTC (%.0f мин назад)' % (cron[:16], age_min(cron)))
@@ -182,7 +195,7 @@ for u in (json.load(open(cfgp, encoding='utf-8')).get('urls', []) if os.path.exi
 
 c.save_state('healthcheck.json', {'ts': c.now(), 'results': R})
 for r in R:
-    print('%-5s %-24s %-44s %s' % (r['status'], r['group'][:24], r['check'][:44], r['note']))
+    print('%-5s %-24s %-58s %s' % (r['status'], r['group'][:24], r['check'][:58], r['note']))
 n = {k: sum(1 for r in R if r['status'] == k) for k in ('OK', 'WARN', 'MISS', 'FAIL')}
 print('\nИтог: работает %(OK)d, с оговоркой или не проверено %(WARN)d, не ставилось / не задано %(MISS)d, не работает %(FAIL)d' % n)
 sys.exit(1 if n['FAIL'] else 0)

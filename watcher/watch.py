@@ -11,6 +11,7 @@ runs/<UTC-время>/ с файлами digest.md (выжимка для раз
   --no-notify    ничего не отправлять; неотправленное остаётся в очереди и уйдёт при первом обычном запуске
   --source cron  пометить запуск как запуск по расписанию (итоговая проверка по этой метке видит, что расписание сработало)
   --test-notify  отправить одно тестовое сообщение в канал тревог и выйти
+  --source first  первый ручной запуск на шаге 8: отправляет накопленное, но срабатыванием расписания не считается
   --init-config  создать watcher/config.json из образца и настроек журнала мастера (название, адреса стендов) и выйти
 
 ВАЖНО ДЛЯ МАСТЕРА УСТАНОВКИ: это эталон, а не готовый продукт. На шаге 5 мастер обязан прогнать каждый
@@ -70,6 +71,11 @@ def collect_pods(run, prev):
         if p['status'].get('phase') != 'Running' or not ready:
             run.alert('pod-not-ready:' + base, 'crit', 'Под %s не готов (%s)' % (name, p['status'].get('phase')))
         old = (prev.get('pods') or {}).get(base)
+        if not prev.get('pods') and restarts:      # первый запуск: перезапуски, случившиеся до начала наблюдения
+            oom = last.get('reason') == 'OOMKilled'
+            run.alert('pod-restarted-before:' + base, 'info',
+                      'Под %s до начала наблюдения перезапускался %s раз; последняя причина: %s%s' % (
+                          name, restarts, ('НЕХВАТКА ПАМЯТИ (OOMKilled)' if oom else last.get('reason')) or 'неизвестна', (', ' + str(last.get('finishedAt'))[:16]) if last.get('finishedAt') else ''))
         if old:
             if restarts > old.get('restarts', 0) and name == old.get('pod'):
                 oom = last.get('reason') == 'OOMKilled'
@@ -233,24 +239,33 @@ COLLECTORS = [('pods', collect_pods), ('logs', collect_logs), ('jcode_ops', coll
 
 
 # ---------------------------------------------------------------- уведомления
+def answer(st, d):
+    """Что ответил канал тревог — без адреса и ключа."""
+    if not st:
+        return 'нет связи с адресом канала (%s)' % str(d).split(':')[0]
+    return 'канал ответил HTTP %s%s' % (st, '' if st == 200 else ': ' + ' '.join(str(d).split())[:120])
+
+
 def notify(text):
+    """(доставлено?, что ответил канал); (None, …) — канал не задан."""
     n = c.load_env('notify.env')
     kind = (n.get('NOTIFY_KIND') or 'none').lower()
     if kind == 'telegram':
         st, d = c.http('POST', 'https://api.telegram.org/bot%s/sendMessage' % n['TELEGRAM_BOT_TOKEN'],
                        body={'chat_id': n['TELEGRAM_CHAT_ID'], 'text': text[:4000], 'disable_web_page_preview': True}, timeout=20)
-        return st == 200
+        return st == 200, answer(st, d)
     if kind == 'mattermost':
         st, d = c.http('POST', n['MATTERMOST_WEBHOOK_URL'], body={'text': text[:4000]}, timeout=20)
-        return st == 200
-    return None  # канал не задан
+        return st == 200, answer(st, d)
+    return None, 'канал не задан'
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--config', default=os.path.join(HERE, 'config.json'))
     ap.add_argument('--no-notify', action='store_true')
-    ap.add_argument('--source', default='manual', choices=['manual', 'cron'])
+    ap.add_argument('--source', default='manual', choices=['manual', 'cron', 'first'],
+                    help='cron — запуск планировщиком (только он отмечается как срабатывание расписания); first — первый ручной запуск на шаге 8')
     ap.add_argument('--test-notify', action='store_true')
     ap.add_argument('--init-config', action='store_true')
     a = ap.parse_args()
@@ -268,8 +283,13 @@ def main():
         json.dump(cfg, open(a.config, 'w', encoding='utf-8'), ensure_ascii=False, indent=2); print('создан %s: %s; адресов стендов: %d' % (a.config, cfg['title'], len(cfg['urls']))); sys.exit(0)
     cfg = json.load(open(a.config, encoding='utf-8'))
     if a.test_notify:
-        r = notify('%s: сторож инстанса подключён, это тестовое сообщение.' % cfg.get('title', 'Стенд Gina'))
-        print({True: 'доставлено', False: 'НЕ доставлено — проверь notify.env', None: 'канал тревог не задан (NOTIFY_KIND=none)'}[r]); sys.exit(0 if r is not False else 1)
+        r, detail = notify('%s: сторож инстанса подключён, это тестовое сообщение.' % cfg.get('title', 'Стенд Gina'))
+        plan = c.load_state('watcher.json', {}) or {}; plan['notify_test'] = {'ts': c.now(), 'ok': bool(r), 'detail': detail}; c.save_state('watcher.json', plan)
+        if r is False:
+            print('НЕ доставлено: %s.' % detail)
+            print('Нет связи — проверь адрес в notify.env и сеть с этой машины. Канал ответил ошибкой — адрес достижим, сообщение не принял сам канал: '
+                  'перескажи оператору ответ дословно, причину не додумывай.'); sys.exit(1)
+        print({True: 'канал принял сообщение (%s) — попроси оператора подтвердить, что оно дошло' % detail, None: 'канал тревог не задан (NOTIFY_KIND=none)'}[r]); sys.exit(0 if r is not False else 1)
     runs = os.path.join(HERE, 'runs'); os.makedirs(runs, exist_ok=True)
     state_path = os.path.join(HERE, 'state.json')
     state = json.load(open(state_path)) if os.path.exists(state_path) else {'open': {}, 'raw': {}, 'outbox': []}
@@ -323,16 +343,19 @@ def main():
         delivery = 'запуск без отправки: в очереди %d' % len(outbox)
     elif ready:
         body = '%s, %s UTC\n%s' % (cfg.get('title', 'Стенд Gina'), now.strftime('%d.%m %H:%M'), '\n'.join(m['text'] for m in ready))
-        sent = notify(body)
+        sent, detail = notify(body)
         if sent is False:
-            delivery = 'НЕ доставлено — повторю при следующем запуске'; run.failed.append('уведомление не доставлено')
+            delivery = 'НЕ доставлено (%s) — повторю при следующем запуске' % detail; run.failed.append('уведомление не доставлено: %s' % detail)
         else:
             text = body; outbox = [m for m in outbox if m not in ready]
             delivery = 'доставлено в канал тревог' if sent else 'канал тревог не задан — сообщения только в этом файле'
     elif outbox:
         delivery = 'тихие часы: в очереди %d до их окончания' % len(outbox)
 
-    d = os.path.join(runs, now.strftime('%Y%m%dT%H%M%SZ')); os.makedirs(d)
+    d = os.path.join(runs, now.strftime('%Y%m%dT%H%M%SZ')); n_ = 1
+    while os.path.exists(d):           # два запуска в одну секунду
+        n_ += 1; d = os.path.join(runs, now.strftime('%Y%m%dT%H%M%SZ') + '-%d' % n_)
+    os.makedirs(d)
     md = ['# Выжимка сторожа: %s, %s UTC' % (cfg.get('title', ''), now.strftime('%d.%m.%Y %H:%M')), '',
           '## Открытые тревоги'] + (['- [%s] %s (с %s)' % (v['sev'], v['text'], v['since'][:16]) for v in opened.values()] or ['- нет'])
     md += ['', '## Изменения за этот запуск'] + (['- ' + l for l in changes] or ['- нет'])
@@ -352,7 +375,7 @@ def main():
     keep = cfg.get('keep_runs_days', 14)   # старые каталоги запусков удаляются
     for name in sorted(os.listdir(runs)):
         try:
-            age = (now - datetime.datetime.strptime(name, '%Y%m%dT%H%M%SZ').replace(tzinfo=datetime.timezone.utc)).days
+            age = (now - datetime.datetime.strptime(name[:16], '%Y%m%dT%H%M%SZ').replace(tzinfo=datetime.timezone.utc)).days
         except ValueError:
             continue
         if age > keep:
