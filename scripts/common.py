@@ -190,9 +190,16 @@ def now():
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
 
 
+def pack_version():
+    """Версия пакета из файла VERSION ('' — пакет старше отметок версий)."""
+    p = os.path.join(PACK, 'VERSION')
+    return open(p, encoding='utf-8').read().strip() if os.path.exists(p) else ''
+
+
 def wizard():
+    v = pack_version()
     return load_state(WIZARD, {'version': 1, 'started': now(), 'completed': False, 'position': '', 'steps': {}, 'settings': {},
-                               'decisions': [], 'confirmations': []})
+                               'decisions': [], 'confirmations': [], 'pack_version': v, 'pack_version_started': v})
 
 
 def settings():

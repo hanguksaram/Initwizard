@@ -13,6 +13,7 @@
   python3 scripts/wizard_state.py consents                  — весь журнал согласий и решений (показать оператору в итоге)
   python3 scripts/wizard_state.py kubectl                   — начало команды kubectl с kubeconfig и пространством инстанса
   python3 scripts/wizard_state.py complete                  — мастер пройден, дальше обычная работа
+  python3 scripts/wizard_state.py update-done               — после обновления пакета: инструкции перечитаны, проверки из блока «ПАКЕТ ОБНОВЛЁН» выполнены
 
 Настройки (ключи set):
   проект:       project_name, product_summary, code_base (путь группы или репозитория), code_host (адрес хостинга кода),
@@ -38,9 +39,56 @@ KEYS = ['project_name', 'product_summary', 'code_base', 'code_host', 'tracker', 
 FEATURES = ['gitlab', 'jira', 'code_conventions', 'product_ui']
 
 
+def track_version(w):
+    """Замечает, что файлы пакета заменены другой версией с прошлого запуска. Возвращает True, если журнал изменён."""
+    cur = c.pack_version()
+    if 'pack_version' not in w and not (w.get('steps') or w.get('settings') or w.get('confirmations') or w.get('decisions')):
+        w['pack_version'] = cur; w['pack_version_started'] = cur        # пустой журнал прежнего формата: считаем начатым на этой версии
+        return False
+    last = w.get('pack_version')
+    if last == cur:
+        return False
+    frm = last or 'без отметки'
+    w['pending_update'] = {'ts': c.now(), 'from': (w.get('pending_update') or {}).get('from') or frm, 'to': cur}
+    w.setdefault('pack_versions', []).append({'ts': c.now(), 'from': last or '', 'to': cur})
+    w.setdefault('pack_version_started', last or '')
+    w['pack_version'] = cur
+    w.setdefault('decisions', []).append({'ts': c.now(), 'step': '—', 'text': 'пакет обновлён: версия %s → %s' % (frm, cur)})
+    return True
+
+
+def update_block(w):
+    u = w.get('pending_update')
+    if not u:
+        return
+    info = c.load_state('update.json', {}) or {}
+    cur_step = next((n for n in c.STEPS if (w['steps'].get(n) or {}).get('status') == 'start'), None)
+    print('=' * 78)
+    print('ПАКЕТ ОБНОВЛЁН: версия %s → %s. Установка не сбрасывается — продолжай с того же шага, но сначала:' % (u['from'], u['to']))
+    print('  1. Перечитай HANDOFF.md целиком%s. Инструкции, которые ты помнишь из прежней версии, могли устареть — верь файлам.'
+          % ((' и файл шага %s' % cur_step) if cur_step else ''))
+    print('  2. Прочитай в CHANGES.md записи новее прежней версии: там сказано, что изменилось и что из-за этого сделать.')
+    print('  3. python3 scripts/access_check.py — состав доступов и их проверка могли измениться.')
+    print('  4. python3 scripts/validate_methodology.py; если шаг 4 уже начат — python3 scripts/mr_rollout.py plan. Строки «в ветке уже есть, '
+          'содержимое другое» значат, что базовый текст в новой версии изменился: каждый такой элемент — после согласия оператора '
+          '(open <номер> --replace-confirmed-by "…"), обычным циклом. Не заменяй молча.')
+    if info.get('to') == u['to'] and info.get('edited_in_place'):
+        print('  5. Файлы поставки, которые правились на месте и заменены новыми: %s. Прежние копии — в %s. Перенеси нужные правки '
+              '(для watcher/watch.py — заново пройди подгонку шага 5 по сохранённой копии) и скажи оператору.' % (', '.join(info['edited_in_place']), info.get('backup')))
+    elif info.get('to') == u['to'] and info.get('backup') and not info.get('edited_known'):
+        print('  5. Прежняя версия была без списка файлов, поэтому копии всех заменённых файлов лежат в %s. Если до обновления ты правил '
+              'watcher/watch.py (шаг 5) — сравни с копией и перенеси правки.' % info['backup'])
+    print('  Согласия прошлой сессии на невыполненные действия недействительны — спроси заново. Оператору скажи одной фразой, что пакет обновлён и что это меняет для него.')
+    print('  Когда сделано: python3 scripts/wizard_state.py update-done')
+    print('=' * 78)
+
+
 def show(w):
+    update_block(w)
     part = [n for n in c.STEPS if (w['steps'].get(n) or {}).get('status') == 'partial']
     print('МАСТЕР УСТАНОВКИ: %s' % (('ПРОЙДЕН%s — режим обычной работы (см. HANDOFF.md, «После установки»)' % (', НО УСТАНОВКА ЧАСТИЧНАЯ (шаги %s)' % ', '.join(part) if part else '')) if w.get('completed') else 'не завершён'))
+    v0 = w.get('pack_version_started')
+    print('Версия пакета: %s%s' % (c.pack_version() or 'не отмечена', (' (установка начата на версии %s)' % (v0 or 'без отметки')) if v0 != c.pack_version() else ''))
     for n, title in c.STEPS.items():
         s = w['steps'].get(n) or {}
         print('  шаг %s (%s): %s%s' % (n, title, {'start': 'идёт', 'done': 'пройден', 'partial': 'пройден частично'}.get(s.get('status'), 'не начат'),
@@ -106,8 +154,19 @@ def consents(w):
 def main():
     a = sys.argv[1:]
     w = c.wizard()
+    if track_version(w):
+        c.save_state(c.WIZARD, w)
     if not a or a[0] == 'show':
         return show(w)
+    if a[0] == 'update-done':
+        u = w.pop('pending_update', None)
+        if not u:
+            print('обновлений пакета, ждущих разбора, нет'); return
+        w['decisions'].append({'ts': c.now(), 'step': '—', 'text': 'после обновления пакета до %s инструкции перечитаны, доступы и методология перепроверены' % u['to']})
+        c.save_state(c.WIZARD, w); print('записано'); return
+    if w.get('pending_update') and a[0] not in ('consents', 'kubectl'):
+        print('ВНИМАНИЕ: пакет обновлён (%s → %s), разбор обновления не завершён — выполни python3 scripts/wizard_state.py show и действуй по блоку «ПАКЕТ ОБНОВЛЁН».'
+              % (w['pending_update']['from'], w['pending_update']['to']))
     if a[0] == 'consents':
         return consents(w)
     if a[0] == 'kubectl':
