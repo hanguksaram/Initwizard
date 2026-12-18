@@ -172,13 +172,13 @@ def collect_api(run, prev):
     env = c.load_env('gina.env')
     if not env.get('GINA_URL'):
         return
-    g = c.Gina()
+    g = c.Gina(session=False)      # сторож под учётной записью человека не входит
     st, h = g.call('GET', '/api/health', auth=False, timeout=20)
     ok = st == 200 and isinstance(h, dict) and h.get('ok')
     lines = ['- /api/health: %s %s' % (st, json.dumps(h, ensure_ascii=False)[:160])]
     if not ok:
         run.alert('api-health', 'crit', 'API Gina не отвечает здоровьем: HTTP %s' % st)
-    if env.get('GINA_OWNER_TOKEN'):
+    if c.api_token(env):
         st, ps = g.call('GET', '/api/prompt-source', timeout=20)
         if st == 200 and isinstance(ps, dict):
             s = ps.get('status') or {}

@@ -13,9 +13,12 @@ STATE = os.path.join(PACK, 'state')
 SECRET_FILES = {
     'gitlab.env': ('required', ['GITLAB_URL', 'GITLAB_TOKEN'],
                    'репозиторий методологии: создание ветки, коммиты, merge request-ы'),
-    'gina.env': ('required', ['GINA_URL', 'GINA_OWNER_TOKEN'],
-                 'API инстанса Gina. Токен владельца даёт полный доступ: им мастер читает настройки и каталог, проверяет ветку '
-                 'без применения, переключает инстанс на ветку POC и создаёт/включает регламент — каждое изменение только после согласия'),
+    'gina.env': ('required', ['GINA_URL', 'GINA_API_TOKEN'],
+                 'API инстанса Gina. Персональный токен API оператор выпускает сам в интерфейсе: им мастер и сторож читают настройки и каталог, '
+                 'создают и включают регламент. Проверять ветку и переключать инстанс этим токеном нельзя — для этого нужен вход (gina-ui.env)'),
+    'gina-ui.env': ('optional', ['GINA_UI_USER', 'GINA_UI_PASSWORD'],
+                    'вход в интерфейс Gina под учётной записью оператора: только так ядро разрешает предпросмотр ветки и переключение инстанса. '
+                    'Без него эти действия оператор выполняет сам в интерфейсе'),
     'k8s.env': ('required', ['KUBECONFIG_PATH', 'K8S_NAMESPACE'],
                 'поды и логи инстанса: сторож и проверки'),
     'db.env': ('optional', ['PG_DSN'], 'PostgreSQL инстанса на чтение: очередь, дела (можно заменить доступом через k8s)'),
@@ -116,14 +119,53 @@ class GitLab:
         return env
 
 
+def api_token(env=None):
+    """Персональный токен API из gina.env. Прежнее имя ключа (GINA_OWNER_TOKEN) тоже читается."""
+    e = env if env is not None else load_env('gina.env')
+    return (e.get('GINA_API_TOKEN') or e.get('GINA_OWNER_TOKEN') or '').strip()
+
+
+def session_allowed():
+    """Разрешил ли оператор мастеру входить в Gina под его учётной записью (gina_session.py allow)."""
+    return bool((load_state('session.json', {}) or {}).get('allowed'))
+
+
+def needs_person(status, body):
+    """True, если ядро отказало потому, что вызов разрешён только человеку, вошедшему в интерфейс:
+    персональному токену он закрыт (403 personal_token_scope_required) либо ключа нет или он не принят (401)."""
+    text = (json.dumps(body, ensure_ascii=False) if isinstance(body, (dict, list)) else str(body)).lower()
+    return status == 401 or (status == 403 and ('personal_token' in text or 'personal token' in text or 'scope' in text))
+
+
 class Gina:
-    def __init__(self):
+    """API инстанса. Обычные вызовы идут с персональным токеном API. Вызов, который ядро разрешает только вошедшему человеку
+    (предпросмотр ветки, переключение источника), повторяется из сессии оператора — если он это разрешил и заполнил gina-ui.env.
+    session=False — никогда не входить (сторож по расписанию)."""
+    def __init__(self, session=True):
         e = load_env('gina.env', must=True)
         self.base = e['GINA_URL'].rstrip('/')
-        self.h = {'Authorization': 'Bearer ' + e['GINA_OWNER_TOKEN']} if e.get('GINA_OWNER_TOKEN') else {}
+        tok = api_token(e)
+        self.h = {'Authorization': 'Bearer ' + tok} if tok else {}
+        self.session = session
+        self.session_error = ''     # почему войти не удалось (для показа оператору)
+        self.via_session = False    # последний вызов выполнен из сессии оператора
 
     def call(self, method, path, body=None, auth=True, timeout=120):
-        return http(method, self.base + path, self.h if auth else None, body, timeout)
+        self.via_session = False
+        st, d = http(method, self.base + path, self.h if auth else None, body, timeout)
+        if not (auth and self.session and needs_person(st, d)):
+            return st, d
+        if not session_allowed():
+            self.session_error = 'вход под учётной записью оператора не разрешён'
+            return st, d
+        import gina_session
+        try:
+            b = gina_session.bearer(self.base)
+        except gina_session.SessionError as e:
+            self.session_error = str(e)
+            return st, d
+        self.via_session = True
+        return http(method, self.base + path, {'Authorization': 'Bearer ' + b} if b else None, body, timeout)
 
 
 def kubectl(args, timeout=60, stdin=None):
@@ -218,17 +260,30 @@ def core_get(path, timeout=120):
     return st, d, 'через внешний API, токеном из gina.env (изнутри пода прочитать нельзя: %s)' % why
 
 
-PERSONAL_TOKEN_HELP = (
-    'ПЕРСОНАЛЬНЫЙ ТОКЕН: этот вызов ядро разрешает только токену владельца инстанса. Это не ошибка в текстах методологии — файлы править не нужно.\n'
-    'Варианты для оператора: (1) получить токен владельца инстанса у администратора платформы и вписать его в gina.env; '
-    '(2) выполнять предпросмотр и переключение самому в интерфейсе Gina; '
-    '(3) с отдельного согласия — мастер выполняет эти вызовы из сессии оператора в интерфейсе (HANDOFF.md, «Персональный токен API Gina»).')
+UI_ENGINES = '/ui/engines'      # Настройки → «Движки»: блок источника промптов с кнопками «Проверить без применения» и «Сохранить»
+
+OWNER_ONLY_HELP = (
+    'ЭТО ДЕЙСТВИЕ ЯДРО РАЗРЕШАЕТ ТОЛЬКО ЧЕЛОВЕКУ, ВОШЕДШЕМУ В ИНТЕРФЕЙС GINA (предпросмотр ветки, переключение источника промптов).\n'
+    'Персональному токену API оно закрыто при любых отмеченных правах. Отдельного «токена владельца» у Gina нет: выпустить его нельзя, '
+    'просить у администратора нечего. Это не ошибка в текстах методологии — файлы править не нужно.\n'
+    'Два пути, выбирает оператор:\n'
+    '  (1) мастер входит под его учётной записью: оператор сам вписывает логин и пароль в ~/.gina-poc/gina-ui.env (права 600), '
+    'ты спрашиваешь согласие и выполняешь  python3 scripts/gina_session.py allow --confirmed-by "<ответ>"  — дальше скрипты входят сами;\n'
+    '  (2) оператор делает это сам в интерфейсе: Настройки → «Движки» (%s). Что вписать и что нажать, подскажет команда, '
+    'на которой остановились.' % UI_ENGINES)
+
+
+def owner_refusal(gi, status, body):
+    """Текст для оператора, если вызов отклонён как «только для вошедшего человека»; '' — отказ был не об этом."""
+    if not needs_person(status, body):
+        return ''
+    why = (' Вход из gina-ui.env не удался: %s.' % gi.session_error) if gi.session_error and session_allowed() else ''
+    return OWNER_ONLY_HELP + why
 
 
 def personal_token_refusal(status, body):
-    """True, если ядро отказало потому, что в gina.env персональный токен, а не токен владельца."""
-    text = json.dumps(body, ensure_ascii=False) if isinstance(body, (dict, list)) else str(body)
-    return status in (401, 403) and ('personal' in text.lower() or 'scope' in text.lower()) or 'personal token' in text.lower() or 'personal_token' in text.lower()
+    """Прежнее имя проверки; оставлено для совместимости."""
+    return needs_person(status, body)
 
 
 def kubectl_prefix():

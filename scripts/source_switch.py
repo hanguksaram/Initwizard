@@ -21,7 +21,7 @@ import common as c
 def current(gi):
     st, ps = gi.call('GET', '/api/prompt-source')
     if st != 200 or not isinstance(ps, dict):
-        sys.exit('GET /api/prompt-source → %s: нужен токен владельца инстанса (gina.env)' % st)
+        sys.exit('GET /api/prompt-source → %s: нужен действующий персональный токен API в gina.env (право чтения «Промпты, исполнители и навыки») либо вход из gina-ui.env' % st)
     return ps.get('config') or {}, ps.get('status') or {}
 
 
@@ -183,19 +183,42 @@ def cmd_show(_):
     print('Ветка POC: %s@%s — %s' % (s.get('methodology_project'), s.get('poc_branch'), 'инстанс УЖЕ читает её' if is_live() else 'инстанс её пока НЕ читает'))
     sw = c.load_state('switch.json')
     if sw:
-        print('Переключено мастером: %s UTC; прежний источник: %s@%s (вернуть: rollback)' % (sw['ts'][:16].replace('T', ' '), sw.get('from_project'), sw.get('from_branch')))
+        print('Переключено %s: %s UTC; прежний источник: %s@%s (вернуть: rollback)' % ('оператором в интерфейсе' if sw.get('by_operator') else 'мастером', sw['ts'][:16].replace('T', ' '), sw.get('from_project'), sw.get('from_branch')))
 
 
-def cmd_preview(_):
+def ui_steps(project, branch, press):
+    base = c.load_env('gina.env').get('GINA_URL', '').rstrip('/')
+    return ('    1. открыть %s%s (Настройки → «Движки»), блок источника промптов;\n'
+            '    2. репозиторий — %s, в поле «Ветка» вписать  %s;\n'
+            '    3. нажать «%s».' % (base, c.UI_ENGINES, project, branch, press))
+
+
+def cmd_preview(a):
     gi = c.Gina(); cfg, _ = current(gi); t = target(cfg)
-    st, pv = gi.call('POST', '/api/prompt-source/preview', {'instance_id': t.get('instance_id'), 'project': t['project'], 'branch': t['branch']}, timeout=180)
-    if c.personal_token_refusal(st, pv):
-        print('Предпросмотр недоступен.\n' + c.PERSONAL_TOKEN_HELP); sys.exit(1)
+    by_op = (getattr(a, 'by_operator', '') or '').strip()
+    if by_op:
+        # Проверку сделал оператор в интерфейсе. Ответа ядра у мастера нет: поимённый список строится по каталогу и дереву ветки.
+        pv = {'ok': True, 'sha': head_of(t['project'], t['branch']), 'items': [], 'by_operator': by_op}
+        c.note_decision(4, 'предпросмотр переключения на %s@%s выполнен оператором в интерфейсе; его слова: %s' % (t['project'], t['branch'], by_op))
+    else:
+        st, pv = gi.call('POST', '/api/prompt-source/preview', {'instance_id': t.get('instance_id'), 'project': t['project'], 'branch': t['branch']}, timeout=180)
+        refusal = c.owner_refusal(gi, st, pv)
+        if refusal:
+            print('Предпросмотр не выполнен.\n' + refusal)
+            print('Путь (2) для этого шага — оператор проверяет сам:\n%s «Сохранить» пока НЕ нажимать.\n'
+                  '  Проверка прошла — выполни:  python3 scripts/source_switch.py preview --by-operator "<слова оператора>"  — команда покажет поимённо, что изменится.'
+                  % ui_steps(t['project'], t['branch'], 'Проверить без применения'))
+            sys.exit(1)
     if not isinstance(pv, dict) or not pv.get('ok'):
         print('Предпросмотр НЕ прошёл: %s' % (pv.get('error') if isinstance(pv, dict) else 'HTTP %s %s' % (st, str(pv)[:200])))
         print('Переключать нельзя, пока ошибка не устранена.'); sys.exit(1)
-    c.save_state('switch_preview.json', {'ts': c.now(), 'sha': pv.get('sha'), 'changes': pv.get('changes'), 'items': pv.get('items'), 'warnings': pv.get('warnings')})
-    print('Предпросмотр переключения на %s@%s (коммит %s) прошёл. Ничего не применено.' % (t['project'], t['branch'], (pv.get('sha') or '')[:8]))
+    c.save_state('switch_preview.json', {'ts': c.now(), 'sha': pv.get('sha'), 'changes': pv.get('changes'), 'items': pv.get('items'), 'warnings': pv.get('warnings'),
+                                         'by_operator': pv.get('by_operator')})
+    if pv.get('by_operator'):
+        print('Предпросмотр переключения на %s@%s выполнен оператором в интерфейсе (записан с его слов). Ничего не применено.' % (t['project'], t['branch']))
+        print('Список ниже составлен по каталогу инстанса и содержимому ветки; какие из одноимённых элементов изменятся по содержанию, из него не видно.')
+    else:
+        print('Предпросмотр переключения на %s@%s (коммит %s) прошёл. Ничего не применено.' % (t['project'], t['branch'], (pv.get('sha') or '')[:8]))
     touched = {(x.get('kind'), x.get('name')) for x in pv.get('items') or []}
     now, why = catalog_now(gi)
     lines = []
@@ -216,7 +239,8 @@ def cmd_preview(_):
         refs, unread = references(gi, dis) if dis else ([], [])
         print('Что изменится в каталоге инстанса:')
         roles = sorted(n for k, n in touched if k == 'role')
-        tail = 'Правила ролей, которые будут заменены: %s.' % (', '.join(roles) or 'нет')
+        tail = ('Правила ролей будут заменены у тех ролей, чьи элементы влиты (python3 scripts/mr_rollout.py status).' if pv.get('by_operator')
+                else 'Правила ролей, которые будут заменены: %s.' % (', '.join(roles) or 'нет'))
         import mr_rollout as r
         st_items = r.state()['items']
         absent = ['%s (%s)' % (i['id'], i['slug']) for i in r.ALL_ITEMS if i.get('core') and st_items.get(i['id'], {}).get('state') not in ('merged', 'already')]
@@ -225,7 +249,7 @@ def cmd_preview(_):
                      'ядро оставляет ПРЕЖНИМИ. Реши это с оператором до переключения.' % ', '.join(absent))
         lines = print_split(res, now, refs, unread, tail)
         c.save_state('switch_preview.json', {'ts': c.now(), 'sha': pv.get('sha'), 'changes': pv.get('changes'), 'items': pv.get('items'), 'warnings': pv.get('warnings'),
-                                             'split': res, 'references': refs})
+                                             'split': res, 'references': refs, 'by_operator': pv.get('by_operator')})
     for wmsg in pv.get('warnings') or []:
         print('  предупреждение ядра: %s' % wmsg); lines.append('предупреждение ядра: %s' % wmsg)
     path = os.path.join(c.STATE, 'switch-preview.md')
@@ -263,7 +287,29 @@ def wait(gi, project, branch, before_sha):
     return None
 
 
+def switched_by_operator(a):
+    """Оператор сам нажал «Сохранить» в интерфейсе: сверяем, что инстанс читает ветку POC, и записываем это."""
+    before = c.load_state('source_before.json')
+    if not before:
+        sys.exit('прежний источник не записан: сначала выполни обычный switch --confirmed-by "…" — он запишет прежний источник и подскажет шаги для оператора')
+    gi = c.Gina(); cfg, _ = current(gi); t = target(cfg)
+    if not is_live():
+        sys.exit('Инстанс всё ещё читает %s@%s, а не ветку POC %s@%s. Переключение не состоялось — уточни у оператора, нажал ли он «Сохранить».'
+                 % (cfg.get('project'), cfg.get('branch'), t['project'], t['branch']))
+    old = before['config']
+    c.confirm('переключение источника промптов на %s@%s выполнено оператором в интерфейсе' % (t['project'], t['branch']), a.by_operator)
+    c.save_state('switch.json', {'ts': c.now(), 'from_project': old.get('project'), 'from_branch': old.get('branch'), 'from_mode': old.get('mode'), 'by_operator': True})
+    s = wait(gi, t['project'], t['branch'], (before.get('status') or {}).get('sha'))
+    if not s:
+        print('Источник переключён, но инстанс за отведённое время не сообщил о применении головы ветки POC. Проверь: python3 scripts/source_switch.py show'); sys.exit(1)
+    print('Инстанс читает ветку POC: состояние %s, коммит %s, ошибка: %s' % (s.get('state'), (s.get('sha') or '')[:8], s.get('error')))
+    if s.get('state') != 'ok':
+        print('Ветка не применена. Вернуть прежний источник: python3 scripts/source_switch.py rollback --confirmed-by "..."'); sys.exit(1)
+
+
 def cmd_switch(a):
+    if (getattr(a, 'by_operator', '') or '').strip():
+        return switched_by_operator(a)
     if not (a.confirmed_by or '').strip():
         sys.exit('нужен дословный ответ оператора: --confirmed-by "..."')
     pv = c.load_state('switch_preview.json')
@@ -281,10 +327,15 @@ def cmd_switch(a):
         c.note_decision(4, 'переключение без базовых элементов %s: %s' % (', '.join(absent), a.without_core))
     c.save_state('source_before.json', {'ts': c.now(), 'config': cfg, 'status': {k: st0.get(k) for k in ('state', 'sha')}})
     st, r = put(gi, t)
-    if c.personal_token_refusal(st, r):
-        sys.exit('Переключение отклонено, прежний источник не изменён.\n' + c.PERSONAL_TOKEN_HELP)
+    refusal = c.owner_refusal(gi, st, r)
+    if refusal:
+        c.save_state('switch_pending.json', {'ts': c.now(), 'confirmed_by': a.confirmed_by})
+        sys.exit('Переключение не выполнено, прежний источник не изменён (он записан для возврата).\n' + refusal + '\n'
+                 'Путь (2) для этого шага — оператор переключает сам:\n%s\n'
+                 '  После его слов «переключил» выполни:  python3 scripts/source_switch.py switch --by-operator "<его слова>"  — команда сверит, что инстанс читает ветку POC.'
+                 % ui_steps(t['project'], t['branch'], 'Сохранить'))
     if st >= 300:
-        sys.exit('переключение отклонено: HTTP %s %s\nПрежний источник не изменён. Оператор может переключить ветку сам в интерфейсе Gina (/ui/engines).' % (st, json.dumps(r, ensure_ascii=False)[:400]))
+        sys.exit('переключение отклонено: HTTP %s %s\nПрежний источник не изменён. Оператор может переключить ветку сам в интерфейсе Gina (%s).' % (st, json.dumps(r, ensure_ascii=False)[:400], c.UI_ENGINES))
     c.confirm('переключение источника промптов на %s@%s' % (t['project'], t['branch']), a.confirmed_by)
     c.save_state('switch.json', {'ts': c.now(), 'from_project': cfg.get('project'), 'from_branch': cfg.get('branch'), 'from_mode': cfg.get('mode')})
     s = wait(gi, t['project'], t['branch'], st0.get('sha'))
@@ -303,6 +354,10 @@ def cmd_rollback(a):
         sys.exit('прежний источник не сохранён (переключение этим скриптом не выполнялось)')
     gi = c.Gina(); _, st_now = current(gi)
     st, r = put(gi, before['config'])
+    refusal = c.owner_refusal(gi, st, r)
+    if refusal:
+        sys.exit('Возврат не выполнен.\n' + refusal + '\nПуть (2) — оператор возвращает сам:\n%s\n  Затем: python3 scripts/source_switch.py show'
+                 % ui_steps(before['config'].get('project'), before['config'].get('branch'), 'Сохранить'))
     if st >= 300:
         sys.exit('возврат отклонён: HTTP %s %s' % (st, json.dumps(r, ensure_ascii=False)[:400]))
     c.confirm('возврат источника промптов на %s@%s' % (before['config'].get('project'), before['config'].get('branch')), a.confirmed_by)
@@ -312,9 +367,9 @@ def cmd_rollback(a):
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(); sub = ap.add_subparsers(dest='cmd', required=True)
-    sub.add_parser('show'); sub.add_parser('preview'); sub.add_parser('inventory')
+    sub.add_parser('show'); sub.add_parser('preview').add_argument('--by-operator', default=''); sub.add_parser('inventory')
     for n in ('switch', 'rollback'):
         sp = sub.add_parser(n); sp.add_argument('--confirmed-by', default='')
-        if n == 'switch': sp.add_argument('--without-core', default='')
+        if n == 'switch': sp.add_argument('--without-core', default=''); sp.add_argument('--by-operator', default='')
     a = ap.parse_args()
     {'show': cmd_show, 'inventory': cmd_inventory, 'preview': cmd_preview, 'switch': cmd_switch, 'rollback': cmd_rollback}[a.cmd](a)

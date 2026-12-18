@@ -9,6 +9,8 @@
   python3 scripts/mr_rollout.py diff <id>             — что именно изменит элемент (показать оператору)
   python3 scripts/mr_rollout.py open <id>             — ветка → коммит → MR → проверка (CI, предпросмотр)
   python3 scripts/mr_rollout.py verify <id>|all       — повторить проверку / сверку (безопасно запускать сколько угодно раз)
+  python3 scripts/mr_rollout.py verify <id> --preview-by-operator "<слова оператора>"
+                                                      — предпросмотр сделал оператор в интерфейсе; записать с его слов
   python3 scripts/mr_rollout.py merge <id> --confirmed-by "<дословный ответ оператора>"
   python3 scripts/mr_rollout.py skip <id> --dry-run   — что будет значить пропуск элемента (ничего не пропускает)
   python3 scripts/mr_rollout.py skip <id> --reason "<почему>" [--after-warning "<ответ оператора>"]
@@ -273,16 +275,31 @@ def preview(branch):
     gi = c.Gina()
     st, ps = gi.call('GET', '/api/prompt-source')
     if st != 200 or not isinstance(ps, dict):
-        return {'ok': False, 'error': 'GET /api/prompt-source → %s (нужен токен владельца)' % st}
+        return {'ok': False, 'error': 'GET /api/prompt-source → %s (нужен действующий персональный токен API в gina.env либо вход из gina-ui.env)' % st}
     cfg = ps.get('config') or {}
     body = {'instance_id': cfg.get('instance_id'), 'project': c.settings()['methodology_project'].strip('/'), 'branch': branch}
     st, pv = gi.call('POST', '/api/prompt-source/preview', body, timeout=180)
-    if c.personal_token_refusal(st, pv):
-        return {'ok': False, 'personal_token': True, 'error': 'ядро не разрешает предпросмотр этому токену (HTTP %s)' % st}
+    refusal = c.owner_refusal(gi, st, pv)
+    if refusal:
+        return {'ok': False, 'owner_only': True, 'help': refusal, 'error': 'предпросмотр ядро разрешает только вошедшему человеку (HTTP %s)' % st}
     return pv if isinstance(pv, dict) else {'ok': False, 'error': 'HTTP %s: %s' % (st, str(pv)[:200])}
 
 
-def check_opened(g, item, s, is_live):
+def ui_preview_steps(branch, item_id, is_live, entity=None):
+    """Что оператору сделать в интерфейсе, если предпросмотр выполняет он сам."""
+    base = c.load_env('gina.env').get('GINA_URL', '').rstrip('/')
+    return ('Путь (2) для этого элемента — оператор проверяет сам:\n'
+            '    1. открыть %s%s (Настройки → «Движки»), блок источника промптов;\n'
+            '    2. в поле «Ветка» вписать  %s  (репозиторий — %s);\n'
+            '    3. нажать «Проверить без применения». «Сохранить» НЕ нажимать: это переключит инстанс на эту ветку;\n'
+            '    4. сказать тебе, что показала проверка: прошла%s — или текст ошибки; затем обновить страницу, чтобы поле вернулось.\n'
+            '  Проверка прошла — запиши её:  python3 scripts/mr_rollout.py verify %s --preview-by-operator "<слова оператора>"\n'
+            '  Ошибка — покажи её оператору как ошибку ядра и действуй по wizard/4-methodology.md, раздел 4.7.'
+            % (base, c.UI_ENGINES, branch, c.settings().get('methodology_project'),
+               (' и что в списке изменений только «%s»' % entity) if is_live and entity else '', item_id))
+
+
+def check_opened(g, item, s, is_live, by_operator=''):
     """Проверка открытого MR: CI и предпросмотр. Возвращает (можно вливать?, причины отказа)."""
     st, mr = g.p('GET', '/merge_requests/%d?include_diverged_commits_count=true' % s['iid'])
     if st != 200:
@@ -303,18 +320,27 @@ def check_opened(g, item, s, is_live):
         print('  ветка MR перебазирована на свежую ветку POC')
     put(item['id'], sha=mr['sha'])
     ci = pipeline_status(g, s['iid'], mr['sha'])
-    pv = preview(s['branch'])
+    if (by_operator or '').strip():
+        # Предпросмотр сделал оператор в интерфейсе: ядро мастеру его не показало, записываем со слов и так и называем.
+        pv = {'ok': True, 'sha': mr['sha'], 'items': [], 'by_operator': by_operator.strip()}
+        c.note_decision(4, 'предпросмотр элемента %s (%s, ветка %s, коммит %s) выполнен оператором в интерфейсе; его слова: %s'
+                        % (item['id'], item['slug'], s['branch'], mr['sha'][:8], by_operator.strip()))
+    else:
+        pv = preview(s['branch'])
     names = [[x.get('kind'), x.get('name')] for x in pv.get('items') or []]
     unexpected = [n for n in names if n[1] != expected_entity(item)] if is_live else []
     put(item['id'], ci=ci, mode='live' if is_live else 'staging',
         preview={'ok': bool(pv.get('ok')), 'sha': pv.get('sha'), 'items': names, 'changes': pv.get('changes'),
-                 'warnings': pv.get('warnings'), 'error': pv.get('error'), 'unexpected': unexpected})
+                 'warnings': pv.get('warnings'), 'error': pv.get('error'), 'unexpected': unexpected, 'by_operator': pv.get('by_operator')})
     print('MR !%s  %s' % (s['iid'], s['url']))
     print('CI репозитория: %s' % {'none': 'для merge request-ов в этом репозитории проверки нет', 'running': 'ещё идёт — повтори verify позже',
                                   'manual': 'ждёт ручного запуска'}.get(ci, ci))
-    print('Предпросмотр на инстансе (ядро разбирает ветку, ничего не применяя): %s' % ('прошёл' if pv.get('ok') else 'НЕ ПРОШЁЛ'))
-    if pv.get('personal_token'):
-        print('  ' + c.PERSONAL_TOKEN_HELP.replace('\n', '\n  '))
+    print('Предпросмотр на инстансе (ядро разбирает ветку, ничего не применяя): %s' % (
+        'выполнен оператором в интерфейсе, записан с его слов — мастер ответа ядра не видел' if pv.get('by_operator') else
+        'прошёл' if pv.get('ok') else 'НЕ ВЫПОЛНЕН' if pv.get('owner_only') else 'НЕ ПРОШЁЛ'))
+    if pv.get('owner_only'):
+        print('  ' + pv['help'].replace('\n', '\n  '))
+        print('  ' + ui_preview_steps(s['branch'], item['id'], is_live, expected_entity(item)))
     elif pv.get('error'):
         print('  ошибка ядра (дословно): %s' % pv['error'])
         print('  Если ошибка называет файл этого элемента — прочитай её и исправь файл. Если она не соответствует файлу (например, предел длины при коротком тексте) — '
@@ -322,15 +348,17 @@ def check_opened(g, item, s, is_live):
     if ci in ('failed', 'canceled'):
         ci_details(g)
     warn_once(item['id'], pv.get('warnings'))
-    if is_live:
+    if is_live and pv.get('by_operator'):
+        print('  режим «вживую»: влитие сразу изменит инстанс; что именно — видел только оператор в интерфейсе.')
+    elif is_live:
         print('  режим «вживую»: влитие сразу изменит на инстансе: %s' % (', '.join('%s %s' % tuple(n) for n in names) or 'ничего (содержимое совпадает с действующим)'))
         if unexpected:
             print('  ЛИШНЕЕ в предпросмотре: %s' % unexpected)
     else:
         print('  режим «подготовка»: инстанс эту ветку пока не читает, влитие на работу агентов не повлияет')
     why = []
-    if pv.get('personal_token'):
-        why.append('предпросмотр недоступен: в gina.env персональный токен, нужен токен владельца')
+    if pv.get('owner_only'):
+        why.append('предпросмотр не выполнен: нужен вход под учётной записью оператора либо проверка оператором в интерфейсе')
     elif not pv.get('ok'):
         why.append('предпросмотр не прошёл')
     elif pv.get('sha') != mr['sha']:
@@ -506,7 +534,7 @@ def cmd_verify(a):
         sys.exit(1 if bad else 0)
     item = ITEMS[a.id]; s = state()['items'].get(a.id) or {}
     if s.get('state') == 'opened':
-        ok, why = check_opened(g, item, s, live())
+        ok, why = check_opened(g, item, s, live(), getattr(a, 'preview_by_operator', ''))
         print('\n' + merge_hint(a.id, s) if ok else '\nВливать НЕЛЬЗЯ: %s.' % '; '.join(why)); sys.exit(0 if ok else 1)
     if s.get('state') in ('merged', 'already'):
         sys.exit(0 if check_merged(g, item, s, live()) else 1)
@@ -694,6 +722,8 @@ def cmd_branches(a):
 
 def cmd_preview_branch(a):
     pv = preview(a.branch)
+    if pv.get('owner_only'):
+        print(pv['help']); print('Для пути (2): в интерфейсе (%s) в поле «Ветка» вписать %s и нажать «Проверить без применения»; «Сохранить» не нажимать.' % (c.UI_ENGINES, a.branch)); sys.exit(1)
     print('Предпросмотр ветки %s: %s' % (a.branch, 'прошёл' if pv.get('ok') else 'НЕ ПРОШЁЛ: %s' % pv.get('error')))
     print('  коммит %s; изменится на инстансе: %s' % ((pv.get('sha') or '')[:8], ', '.join('%s %s' % (x.get('kind'), x.get('name')) for x in pv.get('items') or []) or 'ничего'))
     print('  сводка: %s' % json.dumps(pv.get('changes'), ensure_ascii=False))
@@ -711,6 +741,7 @@ if __name__ == '__main__':
     for name in ('render', 'diff', 'open', 'verify', 'merge', 'skip'):
         p = sub.add_parser(name); p.add_argument('id', choices=sorted(ITEMS) + (['all'] if name == 'verify' else []))
         if name == 'open': p.add_argument('--replace-confirmed-by', default='')
+        if name == 'verify': p.add_argument('--preview-by-operator', default='')
         if name == 'merge': p.add_argument('--confirmed-by', default='')
         if name == 'skip': p.add_argument('--reason', default=''); p.add_argument('--dry-run', action='store_true'); p.add_argument('--after-warning', default='')
     a = ap.parse_args()

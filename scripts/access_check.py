@@ -31,6 +31,8 @@ def check_secret_files():
         filled = [k for k in keys if env.get(k) and not (k == 'NOTIFY_KIND' and env[k].lower() == 'none')]
         if need == 'required':
             missing = [k for k in keys if not env.get(k)]
+            if name == 'gina.env':      # токен API может лежать под прежним именем; без него мастер обходится входом из gina-ui.env
+                missing = [k for k in missing if k != 'GINA_API_TOKEN']
             add('секреты', name, 'FAIL' if missing else 'OK', ('не заполнено: ' + ', '.join(missing)) if missing else 'заполнен')
         else:
             if filled:      # незаполненные необязательные доступы названы ниже, в своих группах, — не дублируем
@@ -77,35 +79,56 @@ def check_gina():
     add('Gina', 'API ' + g.base, 'OK' if ok else 'FAIL', 'отвечает, база данных: %s' % h.get('database') if ok else 'health → %s' % (st or h))
     if not ok:
         return
-    if not env.get('GINA_OWNER_TOKEN'):
-        add('Gina', 'токен владельца', 'FAIL', 'не вписан в gina.env — шаги 4 и 6 без него невозможны')
+    import gina_session
+    try:
+        mode = gina_session.auth_config(g.base).get('mode')
+    except gina_session.SessionError:
+        mode = 'oidc'
+    g0 = c.Gina(session=False)          # только токен API, без входа
+    has_token, has_ui = bool(c.api_token(env)), gina_session.available()
+    if not has_token and not has_ui and mode == 'oidc':
+        add('Gina', 'токен API', 'FAIL', 'в gina.env не вписан персональный токен API (GINA_API_TOKEN) и не заполнен gina-ui.env — читать настройки инстанса нечем')
         return
-    st, ps = g.call('GET', '/api/prompt-source')
-    if st != 200 or not isinstance(ps, dict):
-        add('Gina', 'токен владельца', 'FAIL', 'GET /api/prompt-source → %s; это не токен владельца инстанса или он не действует' % st)
-        return
-    cfg, status = ps.get('config') or {}, ps.get('status') or {}
-    # Чтение доступно и персональному токену. Отличить его можно только вызовом, который разрешён одному владельцу:
-    # предпросмотр ветки, которую инстанс читает сейчас. Предпросмотр ничего не применяет.
-    kind, note = 'unknown', 'читает настройки; предпросмотр не проверялся — права на шаг 4 не подтверждены'
-    if cfg.get('project') and cfg.get('branch'):
-        st2, pv = g.call('POST', '/api/prompt-source/preview', {'instance_id': cfg.get('instance_id'), 'project': cfg['project'], 'branch': cfg['branch']}, timeout=180)
-        if c.personal_token_refusal(st2, pv):
-            kind, note = 'personal', ('это ПЕРСОНАЛЬНЫЙ токен, а не токен владельца: читать настройки им можно, а предпросмотр ветки и переключение инстанса ядро отклоняет. '
-                                      'Шаг 4 с ним не пройти — см. HANDOFF.md, «Персональный токен API Gina»')
-        elif st2 == 200 and isinstance(pv, dict):
-            kind, note = 'owner', 'действует; предпросмотр ветки разрешён'
+    st, ps = g0.call('GET', '/api/prompt-source')
+    if has_token or mode != 'oidc':
+        ok0 = st == 200 and isinstance(ps, dict)
+        add('Gina', 'токен API', 'OK' if ok0 else 'FAIL',
+            ('инстанс вход не проверяет — ключ не нужен' if mode != 'oidc' else 'действует, настройки читает') if ok0 else
+            'GET /api/prompt-source → %s%s; токен не действует, истёк либо при выпуске не отмечено чтение «Промпты, исполнители и навыки»'
+            % (st, (' (%s)' % ps.get('code')) if isinstance(ps, dict) and ps.get('code') else ''))
+    else:
+        add('Gina', 'токен API', 'WARN', 'не вписан: мастер обойдётся входом из gina-ui.env, но сторож по расписанию без токена читает только здоровье инстанса')
+    # Предпросмотр и переключение ядро разрешает только вошедшему человеку. Проверяем тем же вызовом, что и накат: предпросмотр ветки,
+    # которую инстанс читает сейчас (ничего не применяет).
+    kind, note = 'none', ''
+    if mode != 'oidc':
+        kind, note = 'owner', 'инстанс вход не проверяет: предпросмотр и переключение доступны без входа'
+    elif has_ui and c.session_allowed():
+        try:
+            who, res = gina_session.probe(g.base); kind, note = 'owner', 'вход%s работает: %s' % ((' как ' + str(who)) if who else '', res)
+        except gina_session.SessionError as e:
+            kind, note = 'bad', 'вход из gina-ui.env НЕ годится: %s' % e
+    elif has_ui:
+        kind, note = 'pending', ('gina-ui.env заполнен, согласие оператора на вход не записано: спроси и выполни gina_session.py allow --confirmed-by "<ответ>" '
+                                 '(вход при этом будет проверен)')
+    else:
+        if any((x.get('preview') or {}).get('ok') for x in (c.load_state('rollout.json', {'items': {}}) or {}).get('items', {}).values()):
+            kind, note = 'operator', 'предпросмотры выполняет оператор в интерфейсе (%s) — так идёт накат' % c.UI_ENGINES
         else:
-            note = 'читает настройки; предпросмотр текущей ветки ответил HTTP %s — права на шаг 4 не подтверждены' % st2
-    if kind == 'unknown' and any((x.get('preview') or {}).get('ok') for x in (c.load_state('rollout.json', {'items': {}}) or {}).get('items', {}).values()):
-        kind, note = 'owner', 'действует; предпросмотр ветки подтверждён накатом на шаге 4'
-    add('Gina', 'токен владельца', {'owner': 'OK', 'personal': 'WARN', 'unknown': 'WARN'}[kind], note)
+            note = ('gina-ui.env не заполнен: проверять ветки и переключать инстанс мастер не сможет. Скажи оператору сейчас, на шаге 1: либо он вписывает '
+                    'логин и пароль и разрешает вход, либо делает предпросмотры и переключение сам в интерфейсе (%s). «Токена владельца» у Gina нет' % c.UI_ENGINES)
+    add('Gina', 'вход для предпросмотра и переключения', {'owner': 'OK', 'operator': 'OK', 'pending': 'WARN', 'none': 'WARN', 'bad': 'FAIL'}[kind], note)
+    if st != 200 or not isinstance(ps, dict):
+        st, ps = g.call('GET', '/api/prompt-source')
+        if st != 200 or not isinstance(ps, dict):
+            return
+    cfg, status = ps.get('config') or {}, ps.get('status') or {}
     add('Gina', 'источник промптов', 'OK', 'инстанс читает репозиторий %s, ветку %s (состояние %s)' % (cfg.get('project'), cfg.get('branch'), status.get('state')))
     s = c.settings()
     if s.get('methodology_project') and (cfg.get('project') or '').strip('/') != s['methodology_project'].strip('/'):
         add('Gina', 'репозиторий инстанса и репозиторий мастера', 'WARN', 'инстанс читает %s, а мастеру задан %s — при переключении инстанс сменит и репозиторий; '
             'убедись у оператора, что это намеренно' % (cfg.get('project'), s['methodology_project']))
-    c.save_state('prompt_source.json', {'config': cfg, 'status': {k: status.get(k) for k in ('state', 'sha', 'synced_at', 'error')}, 'token_kind': kind})
+    c.save_state('prompt_source.json', {'config': cfg, 'status': {k: status.get(k) for k in ('state', 'sha', 'synced_at', 'error')}, 'owner_access': kind})
 
 
 def check_k8s():

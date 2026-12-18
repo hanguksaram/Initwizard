@@ -31,7 +31,7 @@ def tpl(name):
 def rows(gi):
     st, d = gi.call('GET', '/api/automations')
     if st != 200:
-        sys.exit('GET /api/automations → HTTP %s %s (нужен токен владельца в gina.env)' % (st, str(d)[:200]))
+        sys.exit('GET /api/automations → HTTP %s %s (нужен персональный токен API с правом «Расписания» в gina.env либо вход из gina-ui.env)' % (st, str(d)[:200]))
     return d if isinstance(d, list) else (d.get('items') or d.get('automations') or [])
 
 

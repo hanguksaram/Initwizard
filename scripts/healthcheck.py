@@ -115,7 +115,7 @@ manifest = json.load(open(os.path.join(c.PACK, 'methodology', 'ROLLOUT.json'), e
 manifest['items'] = manifest['items'] + (c.load_state('rollout_extra.json', {'items': []}) or {'items': []})['items']   # перенесённое с инстанса
 rollout = (c.load_state('rollout.json', {'items': {}}))['items']
 skills, agents = (inside.get('skills') or {}).get('names'), (inside.get('agents') or {}).get('names')
-if skills is None or agents is None:        # запасной путь — внешний API с токеном владельца
+if skills is None or agents is None:        # запасной путь — внешний API с токеном из gina.env
     try:
         gi = c.Gina()
         for kind in ('skills', 'agents'):
