@@ -13,7 +13,7 @@
   python3 scripts/source_switch.py switch --confirmed-by "<ответ оператора>"
   python3 scripts/source_switch.py rollback --confirmed-by "<ответ оператора>"   — вернуть прежний источник
 """
-import argparse, json, os, sys, time
+import argparse, json, os, re, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common as c
 
@@ -34,12 +34,8 @@ def target(cfg):
 
 
 def is_live():
-    """True, если инстанс уже читает ветку POC."""
-    try:
-        cfg, _ = current(c.Gina())
-    except SystemExit:
-        return False
-    s = c.settings()
+    """True, если инстанс уже читает ветку POC. Источник не читается — останавливаемся: «не знаю» нельзя выдавать за «не переключён»."""
+    cfg, _ = current(c.Gina()); s = c.settings()
     return cfg.get('mode') == 'git' and (cfg.get('project') or '').strip('/') == (s.get('methodology_project') or '').strip('/') and cfg.get('branch') == s.get('poc_branch')
 
 
@@ -104,11 +100,11 @@ def references(gi, skills):
     arr = arr_of(d, 'items', 'automations')
     if st == 200 and isinstance(arr, list):
         for a in arr:
-            for n in ((a.get('dispatch') or {}).get('skills') or []) if isinstance(a, dict) else []:
+            for n in (a.get('dispatch_skills') or []) if isinstance(a, dict) and a.get('state') != 'retired' else []:
                 if n in skills:
-                    found.append(('регламент «%s»' % a.get('name'), n))
+                    found.append(('расписание «%s»' % a.get('name'), n))
     else:
-        unread.append('регламенты (HTTP %s)' % st)
+        unread.append('расписания (HTTP %s)' % st)
     return found, unread
 
 
@@ -117,9 +113,24 @@ def planned():
     import mr_rollout as r
     out = {'skills': [], 'agents': []}
     for i in r.ALL_ITEMS:
-        if i['kind'] in ('skill', 'agent') and r.applicable(i)[0] and r.state()['items'].get(i['id'], {}).get('state') != 'skipped':
+        if i['id'] == 'base':
+            out['agents'] += sorted({r.repo_path(f).split('/')[1] for f in i['files'] if r.repo_path(f).startswith('agents/')}); out['skills'].append('project')
+        elif i['kind'] in ('skill', 'agent') and i['name'] != 'project' and r.applicable(i)[0] and r.state()['items'].get(i['id'], {}).get('state') != 'skipped':
             out[i['kind'] + 's'].append(i['name'])
     return out
+
+
+def orphan_schedules(gi, agents):
+    """Включённые расписания инстанса, которые отдают работу агенту, выключаемому переключением. Ядро их само не остановит."""
+    st, d = gi.call('GET', '/api/automations')
+    arr = arr_of(d, 'items', 'automations') if st == 200 else None
+    return ['ВНИМАНИЕ: расписание «%s» включено и отдаёт работу агенту %s, которого после переключения не будет. Попроси оператора выключить его '
+            'в интерфейсе Gina до переключения: ядро само его не остановит.' % (a.get('name'), a.get('dispatch_agent'))
+            for a in arr or [] if isinstance(a, dict) and a.get('state') == 'armed' and a.get('dispatch_agent') in set(agents)]
+
+
+ROLES_NOTE = ('Инструкции ролей платформы (планировщик, исполнитель, распределитель, завершение), пришедшие с анклавом, сменятся: действовать будут '
+              'встроенные инструкции платформы и короткие правила базового цикла. Возврат прежнего источника вернёт те из них, что записаны в его ветке.')
 
 
 def split(now, after, touched=()):
@@ -156,6 +167,7 @@ def print_split(res, now, refs, unread, word_after):
 
 def cmd_inventory(_):
     gi = c.Gina(); cfg, _st = current(gi)
+    remember(gi, cfg, _st)
     now, why = catalog_now(gi)
     if now is None:
         sys.exit('каталог инстанса не читается (%s) — список того, что работает сейчас, составить нечем. Спроси оператора, чем на инстансе пользуются.' % why)
@@ -167,7 +179,7 @@ def cmd_inventory(_):
     print('Инстанс сейчас читает: репозиторий %s, ветка %s.' % (cfg.get('project'), cfg.get('branch')))
     print('Что включено в каталоге инстанса и что с этим станет после переключения на ветку POC (по плану наката; ничего не изменено):')
     lines = print_split(res, now, refs, unread,
-                        'Правила ролей (исполнитель, планировщик, диспетчер, завершение) будут заменены правилами пакета — у тех ролей, чьи элементы влиты.\n'
+                        '\n'.join([ROLES_NOTE] + orphan_schedules(gi, res['agents']['disabled'])) + '\n'
                         'Спроси оператора про каждую строку из «БУДУТ ВЫКЛЮЧЕНЫ»: нужна ли она. По строкам с «ИМ ПОЛЬЗУЕТСЯ» нужен отдельный прямой ответ. Нужна — перенеси в ветку POC как есть:\n'
                         '  python3 scripts/mr_rollout.py keep skill|agent <имя> --confirmed-by "<ответ оператора>"')
     c.save_state('instance_inventory.json', {'ts': c.now(), 'source': {k: cfg.get(k) for k in ('mode', 'project', 'branch')}, 'now': now, 'planned': plan, 'split': res, 'references': refs})
@@ -182,7 +194,7 @@ def cmd_show(_):
     print('Состояние: %s, применён коммит %s, синхронизация %s, ошибка: %s' % (st.get('state'), (st.get('sha') or '')[:8], st.get('synced_at'), st.get('error')))
     print('Ветка POC: %s@%s — %s' % (s.get('methodology_project'), s.get('poc_branch'), 'инстанс УЖЕ читает её' if is_live() else 'инстанс её пока НЕ читает'))
     sw = c.load_state('switch.json')
-    if sw:
+    if sw and is_live():
         print('Переключено %s: %s UTC; прежний источник: %s@%s (вернуть: rollback)' % ('оператором в интерфейсе' if sw.get('by_operator') else 'мастером', sw['ts'][:16].replace('T', ' '), sw.get('from_project'), sw.get('from_branch')))
 
 
@@ -194,7 +206,14 @@ def ui_steps(project, branch, press):
 
 
 def cmd_preview(a):
-    gi = c.Gina(); cfg, _ = current(gi); t = target(cfg)
+    gi = c.Gina(); cfg, st0 = current(gi); t = target(cfg)
+    if is_live():
+        print('Инстанс УЖЕ читает ветку POC — переключать нечего.' + ('' if c.load_state('switch.json') else
+              ' Переключение в журнале не записано: похоже, в интерфейсе нажали «Сохранить». Скажи оператору и запиши: source_switch.py switch --by-operator "<его слова>". '
+              'Что при этом выключилось — state/instance-inventory.md.')); return
+    remember(gi, cfg, st0)
+    if base_missing():
+        print('ВНИМАНИЕ: базовый цикл (элемент base) ещё не влит — переключать пока нечего, switch откажет.')
     by_op = (getattr(a, 'by_operator', '') or '').strip()
     if by_op:
         # Проверку сделал оператор в интерфейсе. Ответа ядра у мастера нет: поимённый список строится по каталогу и дереву ветки.
@@ -238,15 +257,7 @@ def cmd_preview(a):
         dis = set(res['skills']['disabled'])
         refs, unread = references(gi, dis) if dis else ([], [])
         print('Что изменится в каталоге инстанса:')
-        roles = sorted(n for k, n in touched if k == 'role')
-        tail = ('Правила ролей будут заменены у тех ролей, чьи элементы влиты (python3 scripts/mr_rollout.py status).' if pv.get('by_operator')
-                else 'Правила ролей, которые будут заменены: %s.' % (', '.join(roles) or 'нет'))
-        import mr_rollout as r
-        st_items = r.state()['items']
-        absent = ['%s (%s)' % (i['id'], i['slug']) for i in r.ALL_ITEMS if i.get('core') and st_items.get(i['id'], {}).get('state') not in ('merged', 'already')]
-        if absent:
-            tail += ('\nВНИМАНИЕ: не влиты базовые элементы: %s. Остальные тексты на них опираются; правила роли, которой нет в ветке, '
-                     'ядро оставляет ПРЕЖНИМИ. Реши это с оператором до переключения.' % ', '.join(absent))
+        tail = '\n'.join([ROLES_NOTE] + orphan_schedules(gi, res['agents']['disabled']))
         lines = print_split(res, now, refs, unread, tail)
         c.save_state('switch_preview.json', {'ts': c.now(), 'sha': pv.get('sha'), 'changes': pv.get('changes'), 'items': pv.get('items'), 'warnings': pv.get('warnings'),
                                              'split': res, 'references': refs, 'by_operator': pv.get('by_operator')})
@@ -261,7 +272,10 @@ def cmd_preview(a):
 
 def put(gi, cfg):
     body = {k: cfg.get(k) for k in ('mode', 'instance_id', 'project', 'branch', 'interval_seconds') if cfg.get(k) is not None}
-    return gi.call('PUT', '/api/prompt-source', body, timeout=120)
+    st, r = gi.call('PUT', '/api/prompt-source', body, timeout=120)
+    if not st:
+        sys.exit('Инстанс не ответил (%s): сменился ли источник, не известно. Смотри source_switch.py show и повтори команду.' % r)
+    return st, r
 
 
 def head_of(project, branch):
@@ -272,6 +286,46 @@ def head_of(project, branch):
         return b['commit']['id'] if st == 200 else None
     except SystemExit:
         return None
+
+
+def remember(gi, cfg, status):
+    """Прежний источник и инструкции ролей — для возврата. Снимается до первого места, где оператор может нажать «Сохранить» в интерфейсе.
+    Ветки самого мастера прежним источником не считаются."""
+    import mr_rollout as r
+    s = c.settings(); b = cfg.get('branch') or ''
+    if (cfg.get('project') or '').strip('/') == (s.get('methodology_project') or '').strip('/') and (b == s.get('poc_branch') or b.startswith(r.MANIFEST['branch_prefix'])):
+        return
+    if os.path.exists(os.path.join(c.STATE, 'switch.json')): os.remove(os.path.join(c.STATE, 'switch.json'))     # инстанс не на ветке POC: запись о прошлом переключении устарела
+    c.save_state('source_before.json', {'ts': c.now(), 'config': cfg, 'status': {k: status.get(k) for k in ('state', 'sha')}})
+    save_roles(gi)
+
+
+def save_roles(gi):
+    """Тексты и настройки ролей до переключения. Возврат источника вернёт только то, что записано в прежней ветке;
+    заданное руками в интерфейсе восстанавливается по этому файлу. Прежний снимок с другим содержимым остаётся рядом, с датой в имени."""
+    got = {name: gi.call('GET', '/api/' + name) for name in ('planner', 'worker', 'chooser', 'facilitator')}
+    bad = ['%s (HTTP %s)' % (n, st) for n, (st, _) in got.items() if st not in (200, 404)]   # 404 — такой роли на этой версии ядра нет
+    if bad:
+        sys.exit('Прежние инструкции ролей не прочитаны: %s. Переключение не выполнялось: без копии их не восстановить. Повтори команду.' % ', '.join(bad))
+    roles = {n: d for n, (st, d) in got.items() if st == 200}; old = c.load_state('roles_before.json') or {}
+    if old.get('roles') == roles:
+        return
+    if old.get('roles'):
+        c.save_state('roles_before-%s.json' % re.sub(r'\D', '', old.get('ts') or '')[:14], old)
+    c.save_state('roles_before.json', {'ts': c.now(), 'roles': roles})
+    print('Прежние инструкции ролей сохранены: %s' % os.path.join(c.STATE, 'roles_before.json'))
+
+
+def base_missing():
+    """Базовый цикл стоит в ветке POC? Журналу одному не верим: он мог остаться от другой ветки."""
+    import mr_rollout as r
+    if not r.installed(r.state()['items'].get('base', {})):
+        return True
+    try:
+        there = branch_names(c.GitLab(), c.settings()['poc_branch'])['agents']
+    except RuntimeError as e:
+        sys.exit('%s — не видно, есть ли в ветке POC базовый цикл. Повтори команду.' % e)
+    return bool({p.split('/')[1] for p in r.BASE_FILES if p.startswith('agents/')} - set(there))
 
 
 def wait(gi, project, branch, before_sha):
@@ -289,14 +343,14 @@ def wait(gi, project, branch, before_sha):
 
 def switched_by_operator(a):
     """Оператор сам нажал «Сохранить» в интерфейсе: сверяем, что инстанс читает ветку POC, и записываем это."""
-    before = c.load_state('source_before.json')
-    if not before:
-        sys.exit('прежний источник не записан: сначала выполни обычный switch --confirmed-by "…" — он запишет прежний источник и подскажет шаги для оператора')
+    before = c.load_state('source_before.json') or {}
     gi = c.Gina(); cfg, _ = current(gi); t = target(cfg)
     if not is_live():
         sys.exit('Инстанс всё ещё читает %s@%s, а не ветку POC %s@%s. Переключение не состоялось — уточни у оператора, нажал ли он «Сохранить».'
                  % (cfg.get('project'), cfg.get('branch'), t['project'], t['branch']))
-    old = before['config']
+    old = before.get('config') or {}
+    if not old:
+        print('ВНИМАНИЕ: какую ветку инстанс читал раньше, мастер записать не успел. Спроси оператора и запиши решением; вернуть её сможет только он — в интерфейсе (%s).' % c.UI_ENGINES)
     c.confirm('переключение источника промптов на %s@%s выполнено оператором в интерфейсе' % (t['project'], t['branch']), a.by_operator)
     c.save_state('switch.json', {'ts': c.now(), 'from_project': old.get('project'), 'from_branch': old.get('branch'), 'from_mode': old.get('mode'), 'by_operator': True})
     s = wait(gi, t['project'], t['branch'], (before.get('status') or {}).get('sha'))
@@ -317,15 +371,12 @@ def cmd_switch(a):
         sys.exit('сначала preview: оператор должен увидеть, что изменится')
     gi = c.Gina(); cfg, st0 = current(gi); t = target(cfg)
     if is_live():
-        print('инстанс уже читает ветку POC — переключение не требуется'); return
-    import mr_rollout as r
-    absent = ['%s (%s)' % (i['id'], i['slug']) for i in r.ALL_ITEMS if i.get('core') and r.state()['items'].get(i['id'], {}).get('state') not in ('merged', 'already')]
-    if absent and not (a.without_core or '').strip():
-        sys.exit('Не влиты базовые элементы: %s. Переключение без них оставит методологию неполной (правила роли, которой нет в ветке, ядро оставляет прежними).\n'
-                 'Назови это оператору. Если он всё равно решает переключать — повтори с --without-core "<его ответ на это предупреждение>".' % ', '.join(absent))
-    if absent:
-        c.note_decision(4, 'переключение без базовых элементов %s: %s' % (', '.join(absent), a.without_core))
-    c.save_state('source_before.json', {'ts': c.now(), 'config': cfg, 'status': {k: st0.get(k) for k in ('state', 'sha')}})
+        if c.load_state('switch.json'):
+            print('инстанс уже читает ветку POC — переключение не требуется'); return
+        a.by_operator = a.confirmed_by; return switched_by_operator(a)      # «Сохранить» нажали раньше, чем спросил мастер: записываем как есть
+    if base_missing():
+        sys.exit('Базовый цикл (элемент base) не влит — переключать нечего. Если ветку собирала прежняя версия пакета, сначала перейди на новый состав: CHANGES.md, запись 2026.12.22.')
+    remember(gi, cfg, st0)
     st, r = put(gi, t)
     refusal = c.owner_refusal(gi, st, r)
     if refusal:
@@ -351,8 +402,11 @@ def cmd_rollback(a):
         sys.exit('нужен дословный ответ оператора: --confirmed-by "..."')
     before = c.load_state('source_before.json')
     if not before:
-        sys.exit('прежний источник не сохранён (переключение этим скриптом не выполнялось)')
-    gi = c.Gina(); _, st_now = current(gi)
+        sys.exit('Прежний источник мастеру не известен: инстанс переключили в интерфейсе раньше, чем он был записан. Вернуть его может оператор: '
+                 'Настройки → «Движки» (%s), вписать прежние репозиторий и ветку, «Сохранить».' % c.UI_ENGINES)
+    gi = c.Gina(); cfg, st_now = current(gi)
+    if all(cfg.get(k) == before['config'].get(k) for k in ('mode', 'project', 'branch')):
+        sys.exit('Инстанс и так читает %s@%s — возвращать нечего. Нужен источник, который был до этой ветки, — branch_setup.py create --name %s, затем rollback.' % (cfg.get('project'), cfg.get('branch'), cfg.get('branch')))
     st, r = put(gi, before['config'])
     refusal = c.owner_refusal(gi, st, r)
     if refusal:
@@ -360,9 +414,14 @@ def cmd_rollback(a):
                  % ui_steps(before['config'].get('project'), before['config'].get('branch'), 'Сохранить'))
     if st >= 300:
         sys.exit('возврат отклонён: HTTP %s %s' % (st, json.dumps(r, ensure_ascii=False)[:400]))
+    if os.path.exists(os.path.join(c.STATE, 'switch.json')): os.remove(os.path.join(c.STATE, 'switch.json'))
     c.confirm('возврат источника промптов на %s@%s' % (before['config'].get('project'), before['config'].get('branch')), a.confirmed_by)
     s = wait(gi, before['config'].get('project') or '', before['config'].get('branch'), st_now.get('sha'))
     print('Источник возвращён на %s@%s: %s' % (before['config'].get('project'), before['config'].get('branch'), ('инстанс применил её, состояние %s' % s.get('state')) if s else 'применение не подтверждено за отведённое время — проверь show'))
+    shots = sorted(f for f in os.listdir(c.STATE) if f.startswith('roles_before'))
+    if shots:
+        print('Инструкции ролей, которых в прежней ветке нет (заданные руками в интерфейсе), сами не вернутся: их тексты — в %s%s; вписывает оператор в интерфейсе.'
+              % (', '.join(os.path.join(c.STATE, f) for f in shots), ' (от раннего снимка к позднему; бывшие до установки — в первом)' if len(shots) > 1 else ''))
 
 
 if __name__ == '__main__':
@@ -370,6 +429,6 @@ if __name__ == '__main__':
     sub.add_parser('show'); sub.add_parser('preview').add_argument('--by-operator', default=''); sub.add_parser('inventory')
     for n in ('switch', 'rollback'):
         sp = sub.add_parser(n); sp.add_argument('--confirmed-by', default='')
-        if n == 'switch': sp.add_argument('--without-core', default=''); sp.add_argument('--by-operator', default='')
+        if n == 'switch': sp.add_argument('--by-operator', default='')
     a = ap.parse_args()
     {'show': cmd_show, 'inventory': cmd_inventory, 'preview': cmd_preview, 'switch': cmd_switch, 'rollback': cmd_rollback}[a.cmd](a)

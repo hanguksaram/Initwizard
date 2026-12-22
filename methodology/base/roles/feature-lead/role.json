@@ -1,0 +1,23 @@
+{
+  "role": "feature-lead",
+  "keys": [
+    {
+      "key": "planner_rules",
+      "present": true,
+      "file": "planner_rules.md"
+    },
+    {
+      "key": "planner_base_prompt",
+      "present": false
+    },
+    {
+      "key": "planner_prompt_composition",
+      "present": false
+    },
+    {
+      "key": "planner_reminder_instructions",
+      "present": false
+    }
+  ],
+  "settings": {}
+}

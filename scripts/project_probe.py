@@ -126,6 +126,10 @@ def cmd_repos(_):
     for r in res:
         print('  %-40s ветка %-8s веток %-3s MR %-4s CI-файл %-3s %s' % (r['path'][-40:], r['default_branch'], r['branch_count'], r['merge_requests_total'],
               'да' if r['has_ci_file'] else 'нет', ', '.join('%s %s%%' % kv for kv in list(r['languages'].items())[:3])))
+    for r in res:
+        spec = [d for d in r['top'] if d.lower() in ('specs/', 'spec/', 'openspec/', '.specify/')]
+        if spec or 'docs/' in r['top']:
+            print('  %-40s %s' % (r['path'][-40:], 'Похоже на спецификации: %s' % ', '.join(spec) if spec else 'есть docs/ — внутрь не заглядывал'))
     print('README и состав каталогов сохранены в state/project/facts.json — назначение репозиториев выводи из них, а не из названий.')
 
 
@@ -170,6 +174,32 @@ def cmd_ci(_):
               ('%s от %s (%s)' % (last['status'], last['created'][:10], last['ref'])) if last else 'сборок не было', ('причины отказов: ' + ', '.join(why)) if why else ''))
         if i.get('branch_mismatch'):
             print('  %-40s НЕСТЫКОВКА: %s — запиши как есть, причину не додумывай' % ('', i['branch_mismatch']))
+
+
+def cmd_merge(_):
+    """Дадут ли учётной записи агентов влить изменение в основную ветку каждого репозитория. Ничего не вливает."""
+    code = Code(); res = []
+    for r in repos_or_exit():
+        if not r['default_branch']:
+            res.append({'path': r['path'], 'branch': '—', 'can_merge': None, 'why': 'репозиторий пуст'}); continue
+        a, b = '/projects/%s' % r['id'], '/projects/%s/repository/branches/%s' % (r['id'], q(r['default_branch']))
+        got = code.many([a, b]); p, br = got[a][1], got[b][1]
+        perm = (p.get('permissions') or {}) if got[a][0] == 200 and isinstance(p, dict) else {}
+        level = max((perm.get('project_access') or {}).get('access_level') or 0, (perm.get('group_access') or {}).get('access_level') or 0)
+        if got[a][0] != 200 or got[b][0] != 200 or not level:
+            can, why = None, 'права не видны'
+        elif br.get('protected') and level < 40 and not br.get('developers_can_merge'):
+            can, why = False, 'ветка защищена, уровень учётной записи %s' % level
+        else:
+            can, why = level >= 30, 'уровень %s%s' % (level, ', ветка защищена' if br.get('protected') else '')
+        res.append({'path': r['path'], 'branch': r['default_branch'], 'can_merge': can, 'why': why})
+    save('merge', res, code.note)
+    print('Право влития в основную ветку. Источник: %s' % code.note)
+    if code.mode != 'proxy':
+        print('ВНИМАНИЕ: прочитано токеном мастера, а не учётной записью агентов, — про агентов этот ответ ничего не доказывает.')
+    for i in res:
+        print('  %-40s %-8s %-10s %s' % (i['path'][-40:], i['branch'], {True: 'дадут', False: 'НЕ ДАДУТ', None: 'не ясно'}[i['can_merge']], i['why']))
+    print('По настройкам ветки; правила одобрения и CI могут запретить влитие отдельно — окончательно это покажет первое дело.')
 
 
 def cmd_conventions(_):
@@ -470,9 +500,9 @@ def cmd_show(_):
 if __name__ == '__main__':
     import argparse
     ap = argparse.ArgumentParser(); sub = ap.add_subparsers(dest='cmd', required=True)
-    for n in ('detect', 'repos', 'ci', 'conventions', 'tracker', 'env', 'stands', 'routes', 'show'):
+    for n in ('detect', 'repos', 'ci', 'merge', 'conventions', 'tracker', 'env', 'stands', 'routes', 'show'):
         sub.add_parser(n)
     pu = sub.add_parser('ui'); pu.add_argument('--where', default='auto', choices=['auto', 'local', 'pod']); pu.add_argument('--no-login', action='store_true', help='не входить, даже если в ui.env есть учётная запись')
     a = ap.parse_args()
-    {'detect': cmd_detect, 'repos': cmd_repos, 'ci': cmd_ci, 'conventions': cmd_conventions, 'tracker': cmd_tracker, 'env': cmd_env, 'stands': cmd_stands,
+    {'detect': cmd_detect, 'repos': cmd_repos, 'ci': cmd_ci, 'merge': cmd_merge, 'conventions': cmd_conventions, 'tracker': cmd_tracker, 'env': cmd_env, 'stands': cmd_stands,
      'ui': cmd_ui, 'routes': cmd_routes, 'show': cmd_show}[a.cmd](a)

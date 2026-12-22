@@ -14,7 +14,7 @@ kubeconfig*.yaml
 __pycache__/
 *.pyc
 
-# навыки проекта составляет мастер на шаге 2 — в поставку не входят
-methodology/files/skills/project/SKILL.md
-methodology/files/skills/code-conventions/SKILL.md
-methodology/files/skills/product-ui/SKILL.md
+# навыки проекта составляет мастер на шаге 3 — в поставку не входят (files/ — прежнее место, до версии 2026.12.22)
+methodology/project/skills/*/SKILL.md
+methodology/project/rollout.json
+methodology/files/skills/*/SKILL.md

@@ -3,7 +3,7 @@
 
 Запуск: python3 scripts/healthcheck.py
 Проверяет: доступы (как на шаге 1), поды инстанса, прокси GitLab и Jira изнутри пространства, какую ветку читает
-инстанс, каталог инстанса против элементов POC, регламент побудки по сборке, сторожа инстанса, стенды продукта.
+инстанс, каталог инстанса против элементов POC, сторожа инстанса, стенды продукта.
 
 Статусы: OK — работает; WARN — работает с оговоркой или не проверено; MISS — не ставилось / не задано по решению
 оператора; FAIL — должно работать, но не работает. Код возврата 1, если есть FAIL.
@@ -11,7 +11,7 @@
 import json, os, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common as c
-import source_switch
+import mr_rollout
 
 R = []
 def add(group, name, status, note=''):
@@ -44,6 +44,9 @@ const L="http://localhost:8080";const out={};
   else if(k=="jira")out[k]={status:r.status,user:j&&j.name};
   else{const a=Array.isArray(j)?j:(j&&(j.items||j.skills||j.agents));out[k]={status:r.status,names:(r.status==200&&Array.isArray(a))?a.filter(x=>x.enabled!==false).map(x=>x.name):null}}
  }catch(e){out[k]={status:0,error:String(e.message)}}}
+// Побудка дел по окончании сборки встроена в ядро с 1.8.2; своего адреса у неё нет — смотрим, есть ли её файл рядом с остальными файлами ядра.
+try{const fs=require("fs");const dirs=["packages/core/src/runtime","packages/core/dist/runtime"].filter(d=>fs.existsSync(d));
+ out.build_watch={known:dirs.length>0,found:dirs.some(d=>fs.readdirSync(d).some(f=>f.startsWith("build-watch.")))}}catch(e){out.build_watch={known:false}}
 console.log(JSON.stringify(out))})()'''
 rc, out, err = c.kubectl(['exec', 'deploy/gina-evd', '--', 'node', '-e', probe], timeout=90)
 inside = {}
@@ -61,6 +64,11 @@ if inside:
             add('прокси Gina', title, 'MISS', 'к этому проекту не применимо: признак %s выключен на шаге 3' % key)
     if c.feature('gitlab'): add('прокси Gina', 'GitLab без токена', 'OK' if g.get('status') == 200 else 'FAIL', 'пользователь %s' % g.get('user') if g.get('status') == 200 else 'HTTP %s' % g.get('status'))
     if c.feature('jira'): add('прокси Gina', 'Jira без токена', 'OK' if j.get('status') == 200 else 'FAIL', 'пользователь %s' % j.get('user') if j.get('status') == 200 else 'HTTP %s' % j.get('status'))
+    bw = inside.get('build_watch') or {}
+    if c.feature('gitlab') and not c.old_rollout((c.load_state('rollout.json') or {}).get('items', {})):   # прежний накат будит дела своим регламентом
+        add('инстанс', 'побудка дел по окончании сборки', 'OK' if bw.get('found') else 'WARN', 'встроена в ядро' if bw.get('found') else
+            'в ядре её нет (нужно 1.8.2 или новее): дело, которое ждёт долгую сборку, само не проснётся. Допиши в навык project строку «Побудки по сборке нет»' if bw.get('known') else
+            'не определено: устройство образа ядра незнакомое. Нужно ядро 1.8.2 или новее — уточни версию у владельца инстанса')
     convo = [x for x in inside.get('usage', {}).get('items', []) if x.get('direction') == 'conversation']
     add('прокси Gina', 'каналы общения', 'OK' if convo else 'WARN', ', '.join(x['name'] for x in convo)[:140] or 'привязок разговоров нет: просьбы из чата до агентов не дойдут')
 
@@ -93,12 +101,12 @@ else:
     add('готовность', 'агентам есть чем работать', 'WARN', 'не проверялось — python3 scripts/adapter_setup.py readiness')
 
 # 4. какую ветку читает инстанс
-is_live = False
+is_live = None        # None — узнать не удалось
 try:
     gi = c.Gina(); st, ps = gi.call('GET', '/api/prompt-source')
     cfg, status = ((ps.get('config') or {}), (ps.get('status') or {})) if st == 200 and isinstance(ps, dict) else ({}, {})
-    is_live = source_switch.is_live()
     s = c.settings()
+    if st == 200: is_live = mr_rollout.live()
     if st != 200:
         add('инстанс', 'источник промптов', 'FAIL', 'не читается: HTTP %s' % st)
     elif is_live:
@@ -108,10 +116,10 @@ try:
         add('инстанс', 'читает ветку POC', 'MISS', 'НЕТ: инстанс читает %s@%s. Методология POC лежит в ветке «%s» и на работу агентов не влияет, пока источник не переключён'
             % (cfg.get('project'), cfg.get('branch'), s.get('poc_branch')))
 except SystemExit as e:
-    add('инстанс', 'источник промптов', 'FAIL', str(e)[:160])
+    add('инстанс', 'источник промптов', 'FAIL', str(e)[:400])
 
 # 5. элементы POC: ветка и каталог
-manifest = json.load(open(os.path.join(c.PACK, 'methodology', 'ROLLOUT.json'), encoding='utf-8'))
+manifest = c.rollout()
 manifest['items'] = manifest['items'] + (c.load_state('rollout_extra.json', {'items': []}) or {'items': []})['items']   # перенесённое с инстанса
 rollout = (c.load_state('rollout.json', {'items': {}}))['items']
 skills, agents = (inside.get('skills') or {}).get('names'), (inside.get('agents') or {}).get('names')
@@ -126,47 +134,46 @@ if skills is None or agents is None:        # запасной путь — вн
             if kind == 'agents' and agents is None: agents = names
     except SystemExit:
         pass
-for i in manifest['items']:
-    x = rollout.get(i['id'], {}); st = x.get('state'); label = '%s %s' % (i['id'], i['slug'])
+old = c.old_rollout(rollout)
+for k in sorted(k for k, x in rollout.items() if k not in old and k not in {i['id'] for i in manifest['items']} and x.get('state') != 'skipped'):
+    add('методология', k, 'WARN', 'стоит в ветке POC, а записи о нём в methodology/project/rollout.json нет — верни запись; снять элемент: mr_rollout.py remove %s' % k)
+if old:
+    add('методология', 'накат прежней версией пакета', 'WARN', 'элементов: %d. Он действует как действовал; дела, ждущие сборку, будит регламент «СТОРОЖ СБОРКИ» — он должен оставаться включённым. Новый состав ставится в новую ветку — CHANGES.md, запись 2026.12.22' % len(old))
+base_agents = sorted({f.split('/')[3] for f in manifest['items'][0]['files'] if '/agents/' in f})
+for i in [] if old else manifest['items']:
+    x = rollout.get(i['id'], {}); st = x.get('state'); label = i['title'] if i['id'] != 'base' else 'базовый цикл'
     if i.get('feature') and not c.feature(i['feature']) and st is None:
         add('методология', label, 'MISS', 'к этому проекту не применимо: ' + (((c.settings().get('features') or {}).get(i['feature']) or {}).get('reason') or 'признак не включён')); continue
+    if i.get('feature') and not c.feature(i['feature']) and st in ('merged', 'already'):
+        still = not is_live or skills is None or i['name'] in skills
+        add('методология', label, 'WARN' if still else 'MISS', 'признак выключен, а навык ещё стоит — сними его: mr_rollout.py remove %s --reason "…"' % i['id'] if still else 'признак выключен, навык снят'); continue
+    if mr_rollout.unconfirmed(x):
+        add('методология', label, 'WARN', 'снятие влито, но не подтверждено, что инстанс его применил — mr_rollout.py verify %s' % i['id']); continue
     if st == 'skipped':
         add('методология', label, 'MISS', 'пропущено по решению оператора: ' + x.get('reason', '')); continue
     if st is None:
         add('методология', label, 'MISS', 'не ставилось (накат до этого элемента не дошёл)'); continue
     if st == 'opened':
-        add('методология', label, 'WARN', 'merge request открыт, но не влит: %s' % x.get('url', '')); continue
-    if i['kind'] == 'automation':
-        try:
-            gi2 = c.Gina(); st2, d2 = gi2.call('GET', '/api/automations')
-            rows = d2 if isinstance(d2, list) else ((d2.get('items') or d2.get('automations') or []) if isinstance(d2, dict) else [])
-            live_rows = [a for a in rows if a.get('name') == i['name'] and a.get('state') != 'retired']
-        except SystemExit:
-            live_rows, st2 = [], 0
-        if st2 != 200:
-            add('методология', label, 'WARN', 'список регламентов не читается (HTTP %s) — не проверено' % st2)
-        elif not live_rows:
-            add('методология', label, 'FAIL', 'регламента на инстансе нет: дела, ждущие сборку, никто не разбудит')
-        else:
-            a0 = live_rows[0]
-            add('методология', label, 'OK' if a0.get('state') == 'armed' else 'MISS',
-                ('включён' if a0.get('state') == 'armed' else 'создан, но выключен (состояние %s) — дела, ждущие сборку, никто не разбудит' % a0.get('state'))
-                + ('; последняя ошибка: ' + str(a0['last_error'])[:120] if a0.get('last_error') else ''))
-        continue
+        add('методология', label, 'WARN', '%s, но не влит: %s' % ('стоит прежний текст; merge request с изменением открыт' if x.get('prev') else 'merge request открыт', x.get('url', ''))); continue
+    try:                                     # сверяем с веткой сейчас: в журнале — итог последнего verify, а изменение могли откатить в GitLab
+        x['files_ok'] = all(k == 'same' for _, k, _, _ in mr_rollout.compare(mr_rollout.gitlab(), i))
+    except (Exception, SystemExit) as e:
+        add('методология', label, 'WARN', 'сверить с веткой POC не удалось: %s' % str(e)[:160]); continue
     if x.get('files_ok') is False:
-        add('методология', label, 'FAIL', 'влито, но файлы в ветке POC не совпадают с пакетом — выполни mr_rollout.py verify %s' % i['id']); continue
+        add('методология', label, 'FAIL', 'влито, но файлы в ветке POC не совпадают с пакетом — mr_rollout.py verify %s; изменение откатили в GitLab — верни прежний текст и в пакете (HANDOFF.md, «Откатить изменение»)' % i['id']); continue
+    if is_live is None:
+        add('методология', label, 'WARN', 'в ветке POC; действует ли на инстансе — не проверено: источник промптов не читается'); continue
     if not is_live:
         add('методология', label, 'OK' if x.get('files_ok') else 'WARN', 'в ветке POC%s; на инстансе не действует (источник не переключён)' % ('' if x.get('files_ok') else ', сверка не завершена — verify %s' % i['id'])); continue
     if x.get('synced') is False:
         add('методология', label, 'FAIL', 'инстанс не применил: %s' % x.get('sync_note', '')); continue
-    if i['kind'] in ('skill', 'agent'):
-        have = skills if i['kind'] == 'skill' else agents
-        if have is None:
-            add('методология', label, 'WARN', 'в ветке POC; каталог инстанса не читается — наличие на инстансе не проверено')
-        else:
-            add('методология', label, 'OK' if i['name'] in have else 'FAIL', 'в каталоге инстанса' if i['name'] in have else 'влито, но в каталоге инстанса нет — см. source_switch.py show')
-    else:
-        add('методология', label, 'OK', 'правила роли в ветке POC, инстанс её читает')
+    want = {'agents': [], 'skills': []}
+    if i['kind'] == 'base': want = {'agents': base_agents, 'skills': ['project']}
+    else: want[i['kind'] + 's'] = [i['name']]
+    if (want['agents'] and agents is None) or (want['skills'] and skills is None):
+        add('методология', label, 'WARN', 'в ветке POC; каталог инстанса не читается — наличие на инстансе не проверено'); continue
+    lost = [n for n in want['agents'] if n not in (agents or [])] + [n for n in want['skills'] if n not in (skills or [])]
+    add('методология', label, 'FAIL' if lost else 'OK', ('влито, но в каталоге инстанса нет: %s — см. source_switch.py show' % ', '.join(lost)) if lost else 'в каталоге инстанса')
 
 # 6. сторож инстанса
 sp = os.path.join(c.PACK, 'watcher', 'state.json')

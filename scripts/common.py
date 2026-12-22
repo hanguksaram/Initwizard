@@ -15,14 +15,13 @@ SECRET_FILES = {
                    'репозиторий методологии: создание ветки, коммиты, merge request-ы'),
     'gina.env': ('required', ['GINA_URL', 'GINA_API_TOKEN'],
                  'API инстанса Gina. Персональный токен API оператор выпускает сам в интерфейсе: им мастер и сторож читают настройки и каталог, '
-                 'создают и включают регламент. Проверять ветку и переключать инстанс этим токеном нельзя — для этого нужен вход (gina-ui.env)'),
+                 'следят за его состоянием. Проверять ветку и переключать инстанс этим токеном нельзя — для этого нужен вход (gina-ui.env)'),
     'gina-ui.env': ('optional', ['GINA_UI_USER', 'GINA_UI_PASSWORD'],
                     'вход в интерфейс Gina под учётной записью оператора: только так ядро разрешает предпросмотр ветки и переключение инстанса. '
                     'Без него эти действия оператор выполняет сам в интерфейсе'),
     'k8s.env': ('required', ['KUBECONFIG_PATH', 'K8S_NAMESPACE'],
                 'поды и логи инстанса: сторож и проверки'),
     'db.env': ('optional', ['PG_DSN'], 'PostgreSQL инстанса на чтение: очередь, дела (можно заменить доступом через k8s)'),
-    'clickhouse.env': ('optional', ['CH_URL', 'CH_USER', 'CH_PASSWORD', 'CH_DATABASE'], 'телеметрия LLM на чтение'),
     'notify.env': ('optional', ['NOTIFY_KIND', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID', 'MATTERMOST_WEBHOOK_URL'],
                    'куда сторож шлёт тревоги: telegram | mattermost | none'),
     'jira.env': ('optional', ['JIRA_URL', 'JIRA_TOKEN'], 'чтение задач Jira напрямую из сессии агента (агентам Gina не нужно: они ходят через прокси)'),
@@ -94,7 +93,10 @@ class GitLab:
         self.pid = urllib.parse.quote(self.project, safe='')
 
     def call(self, method, path, body=None):
-        return http(method, self.base + path, self.h, body)
+        st, d = http(method, self.base + path, self.h, body)
+        if not st and method != 'GET':          # связь оборвалась на записи: неизвестно, выполнена ли она, — «сделано» говорить нельзя
+            sys.exit('GitLab не ответил (%s): выполнено ли действие, не известно. Повтори команду — она сверится с тем, что в GitLab на самом деле.' % d)
+        return st, d
 
     def p(self, method, path, body=None):
         return self.call(method, '/projects/%s%s' % (self.pid, path), body)
@@ -204,6 +206,20 @@ def wizard():
 
 def settings():
     return wizard().get('settings') or {}
+
+
+def old_rollout(items):
+    """Элементы наката, сделанного версией пакета до 2026.12.22: они назывались номерами 01…17."""
+    return sorted(k for k in items if k[:2].isdigit())
+
+
+def rollout():
+    """Состав наката: ROLLOUT.json из поставки и элементы самого проекта — methodology/project/rollout.json (его обновление пакета не трогает)."""
+    m = json.load(open(os.path.join(PACK, 'methodology', 'ROLLOUT.json'), encoding='utf-8'))
+    own = os.path.join(PACK, 'methodology', 'project', 'rollout.json')
+    if os.path.exists(own):
+        m['items'] += json.load(open(own, encoding='utf-8'))['items']
+    return m
 
 
 def feature(name):

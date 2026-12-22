@@ -1,0 +1,19 @@
+{
+  "role": "dispatcher",
+  "keys": [
+    {
+      "key": "chooser_prompt",
+      "present": false
+    },
+    {
+      "key": "chooser_rules",
+      "present": true,
+      "file": "chooser_rules.md"
+    },
+    {
+      "key": "router_rules",
+      "present": false
+    }
+  ],
+  "settings": {}
+}

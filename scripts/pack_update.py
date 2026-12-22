@@ -21,8 +21,9 @@ PACK = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MANIFEST = 'MANIFEST.sha256'
 # То, что создаёт мастер: в поставку не входит и обновлением не трогается ни при каких условиях.
 KEEP = ('state/', 'watcher/runs/', 'watcher/config.json', 'watcher/state.json', 'watcher/outbox.json', 'watcher/cron.log',
-        'watcher/watch.reference.py', 'methodology/files/skills/project/SKILL.md', 'methodology/files/skills/code-conventions/SKILL.md',
-        'methodology/files/skills/product-ui/SKILL.md', '.git/')
+        'watcher/watch.reference.py', '.git/') + tuple(
+    # составленные навыки проекта; files/ — прежнее место (до версии 2026.12.22): оттуда мастер берёт уже собранные сведения
+    'methodology/%s/skills/%s/SKILL.md' % (d, n) for d in ('project', 'files') for n in ('project', 'code-conventions', 'product-ui'))
 
 
 def sha(path):
@@ -147,7 +148,9 @@ def cmd_apply(a):
     for f in add + replace:
         os.makedirs(os.path.dirname(os.path.join(dst, f)) or dst, exist_ok=True); shutil.copy2(os.path.join(src, f), os.path.join(dst, f))
     for f in stale:
-        os.remove(os.path.join(dst, f))
+        os.remove(os.path.join(dst, f)); d = os.path.dirname(f)
+        while d and not os.listdir(os.path.join(dst, d)):    # опустевшие каталоги прежней версии только сбивают с толку
+            os.rmdir(os.path.join(dst, d)); d = os.path.dirname(d)
     shutil.copy2(os.path.join(src, MANIFEST), os.path.join(dst, MANIFEST))
     os.makedirs(os.path.join(dst, 'state'), exist_ok=True)
     json.dump({'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'from': v_old, 'to': v_new, 'added': add, 'replaced': replace, 'removed': stale,

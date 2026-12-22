@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
-"""Шаг 4 мастера: накат POC-методологии малыми merge request-ами в ветку POC. Один элемент ROLLOUT.json = один MR.
+"""Шаг 4 мастера: накат методологии merge request-ами в ветку POC. Один элемент ROLLOUT.json = один MR.
+Первый элемент — base: базовый агентский цикл, одинаковый для любого проекта. Остальные добавляют к нему особенности этого проекта
+(project, gitlab, jira, code-conventions, product-ui): каждый приносит один навык и дописывает его агентам, базу не переписывает.
 
   python3 scripts/mr_rollout.py plan                  — таблица элементов и состояние
   python3 scripts/mr_rollout.py allow-open --confirmed-by "<ответ оператора>"
                                                       — разовое согласие создавать ветки и MR в ветке POC
-  python3 scripts/mr_rollout.py render <id>           — текст элемента в том виде, в каком его получат агенты: с подстановками и
-                                                        под включённые признаки (ветка POC и GitLab не нужны)
+  python3 scripts/mr_rollout.py render <id>           — текст элемента в том виде, в каком его получат агенты (ветка POC и GitLab не нужны)
   python3 scripts/mr_rollout.py diff <id>             — что именно изменит элемент (показать оператору)
-  python3 scripts/mr_rollout.py open <id>             — ветка → коммит → MR → проверка (CI, предпросмотр)
+  python3 scripts/mr_rollout.py open <id> [--why "что меняем и по какому делу"]
+                                                      — ветка → коммит → MR → проверка (CI, предпросмотр); --why — для правки уже стоящего элемента
   python3 scripts/mr_rollout.py verify <id>|all       — повторить проверку / сверку (безопасно запускать сколько угодно раз)
   python3 scripts/mr_rollout.py verify <id> --preview-by-operator "<слова оператора>"
                                                       — предпросмотр сделал оператор в интерфейсе; записать с его слов
   python3 scripts/mr_rollout.py merge <id> --confirmed-by "<дословный ответ оператора>"
   python3 scripts/mr_rollout.py skip <id> --dry-run   — что будет значить пропуск элемента (ничего не пропускает)
-  python3 scripts/mr_rollout.py skip <id> --reason "<почему>" [--after-warning "<ответ оператора>"]
-                                                      — пропустить; открытый MR закрывается. Базовый элемент — только с --after-warning
+  python3 scripts/mr_rollout.py skip <id> --reason "<почему>"      — пропустить; открытый MR закрывается. Базовый цикл не пропускается.
+                                                      Открыта правка уже стоящего элемента — отказ от правки: элемент остаётся как был
+  python3 scripts/mr_rollout.py remove <id> --reason "<почему>"    — снять стоящий навык или агента: MR, который удаляет его из ветки POC,
+                                                      затем обычный merge. В ветке его уже нет (откатили в GitLab) — просто отметит снятым
   python3 scripts/mr_rollout.py keep skill|agent <имя> --confirmed-by "<ответ оператора>"
                                                       — перенести в ветку POC навык или агента, который действует на инстансе сейчас
                                                         и нужен оператору (как есть, без правок); дальше обычный цикл по выданному номеру
@@ -37,11 +41,11 @@ import argparse, difflib, json, os, sys, time, urllib.parse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common as c
 
-MANIFEST = json.load(open(os.path.join(c.PACK, 'methodology', 'ROLLOUT.json'), encoding='utf-8'))
+MANIFEST = c.rollout()
 EXTRA = (c.load_state('rollout_extra.json', {'items': []}) or {'items': []})['items']   # перенесённое с инстанса по просьбе оператора (keep)
 ALL_ITEMS = MANIFEST['items'] + EXTRA
 ITEMS = {i['id']: i for i in ALL_ITEMS}
-FOOTER = '\n\n---\nPOC-методология, элемент {id} из {n}. Установлено мастером установки по подтверждению оператора.'
+FOOTER = '\n\n---\nЭлемент методологии «{id}». Установлено мастером установки по подтверждению оператора.'
 OPEN_CONSENT = 'создание веток и merge request-ов в ветке POC'
 POLL = float(os.environ.get('GINA_POC_POLL_SECONDS', '5'))   # пауза между опросами; меняется только в испытаниях
 q = lambda s: urllib.parse.quote(s, safe='')
@@ -67,7 +71,12 @@ def gitlab():
 
 
 def live():
+    """Читает ли инстанс ветку POC. Не ясно или он на рабочей ветке элемента — останавливаемся с причиной."""
     import source_switch
+    b = source_switch.current(c.Gina())[0].get('branch') or ''
+    if b.startswith(MANIFEST['branch_prefix']):
+        sys.exit('Инстанс переключён на рабочую ветку %s: вместо «Проверить без применения» нажали «Сохранить». Агенты уже работают по ней, а влитие её удалит. '
+                 'Скажи оператору и верни источник: source_switch.py %s --confirmed-by "<его слова>"' % (b, 'switch' if c.load_state('switch.json') else 'rollback'))
     return source_switch.is_live()
 
 
@@ -83,7 +92,11 @@ PLACEHOLDERS = (('project_name', 'PROJECT_NAME', 'проект'), ('code_base', 
                 ('out_of_scope', 'OUT_OF_SCOPE', 'команда не назвала; сомневаешься, относится ли просьба к проекту, — считай, что относится'),
                 ('branch_rule', 'BRANCH_RULE', 'своего правила команда не назвала'),
                 ('reviewers_by_repo', 'REVIEWERS_BY_REPO', 'по репозиториям отдельно не названы'),
-                ('work_hours', 'WORK_HOURS', 'не названы'), ('docs_location', 'DOCS_LOCATION', 'команда не назвала'))
+                ('work_hours', 'WORK_HOURS', 'не названы'), ('docs_location', 'DOCS_LOCATION', 'команда не назвала'),
+                ('spec_place', 'SPEC_PLACE', '`specs/` в репозитории, где живёт поведение'),
+                ('stand_rule', 'STAND_RULE', 'не описано: на стенд агенты сами не выкладывают, пробуют у себя'),
+                ('work_ends', 'WORK_ENDS', 'человек. Агенты передают ему проверенное изменение'))
+MERGE_BY = {'agents': 'агенты сами, когда reviewer и tester приняли, а автоматическая проверка проекта, если она есть, зелёная или падает ровно на том, на чём падает и без изменения', 'human': 'человек. Агенты передают ему проверенное изменение'}
 
 
 def applicable(item):
@@ -95,49 +108,39 @@ def applicable(item):
     return True, ''
 
 
-def render(text, feature=None, settings=None):
-    """Условные части и несекретные настройки оператора. Три формы условия (признак с «!» — «если выключен»):
-      [если:признак]строка            — строка остаётся только при включённом признаке;
-      [если:признак] … [/если]        — то же для нескольких строк (метки стоят на отдельных строках);
-      {если:признак|часть фразы}      — часть строки, чтобы удаление не рвало предложение."""
-    import re
-    feature = feature or c.feature
-    def keep(neg, name):
-        return feature(name) != bool(neg)
-    text = re.sub(r'\{если:(!?)([a-z_]+)\|([^{}]*)\}', lambda m: m.group(3) if keep(m.group(1), m.group(2)) else '', text)
-    out, skip = [], 0
-    for line in text.split('\n'):
-        if line.strip() == '[/если]':
-            skip = max(0, skip - 1) if skip else 0
-            continue
-        m = re.match(r'^\[если:(!?)([a-z_]+)\]', line)
-        if m and not line[m.end():].strip():           # начало блока
-            if skip or not keep(m.group(1), m.group(2)):
-                skip += 1
-            else:
-                out.append('\x00open')                  # парная метка закрытия ничего не пропускает
-            continue
-        if skip:
-            continue
-        if m:
-            if not keep(m.group(1), m.group(2)):
-                continue
-            line = line[m.end():]
-        out.append(line)
-    text = re.sub(r'\n{3,}', '\n\n', '\n'.join(l for l in out if l != '\x00open'))
-    s = c.settings() if settings is None else settings
+def render(text, settings=None):
+    """Подставляет в навык сведения о проекте из журнала мастера вместо {{…}}. Базовый цикл подстановок не содержит."""
+    s = dict(c.settings() if settings is None else settings)
+    if s.get('merge_by') in MERGE_BY:
+        s['work_ends'] = MERGE_BY[s['merge_by']] + ('. Со слов команды: %s' % s['work_ends'] if s.get('work_ends') else '')
     for key, name, default in PLACEHOLDERS:
         text = text.replace('{{%s}}' % name, s.get(key) or default)
     return text
 
 
-def render_agent(text):
-    """Из набора навыков агента убираются навыки, чей признак выключен."""
-    meta = json.loads(text); sf = MANIFEST.get('skill_features') or {}
-    meta['skills'] = [s for s in meta.get('skills') or [] if s not in sf or c.feature(sf[s])]
-    if isinstance(meta.get('description'), str):
-        meta['description'] = ' '.join(render(meta['description']).split())     # описание тоже собирается под признаки
+def repo_path(f):
+    """methodology/<слой>/skills/x/SKILL.md → skills/x/SKILL.md: слои (base, modules, project) есть только в пакете."""
+    return f.split('/', 2)[2]
+
+
+BASE_FILES = {repo_path(f): f for f in ITEMS['base']['files']}
+
+
+def base_text(path):
+    """Содержимое файла базового цикла из пакета ('' — такого файла в базе нет)."""
+    f = BASE_FILES.get(path)
+    return open(os.path.join(c.PACK, f), encoding='utf-8').read() if f else ''
+
+
+def dump(meta):
     return json.dumps(meta, ensure_ascii=False, indent=2) + '\n'
+
+
+def with_skills(text, extra):
+    """agent.json с дописанными навыками; порядок и остальные поля не меняются."""
+    meta = json.loads(text); have = meta.get('skills') or []
+    add = [s for s in extra if s not in have]
+    return dump({**meta, 'skills': have + add}) if add else text
 
 
 def merge_role_json(existing, ours):
@@ -156,18 +159,10 @@ def merge_role_json(existing, ours):
 
 
 def files_of(item):
-    """[(путь в репозитории, содержимое из пакета)]"""
-    out = []
+    """[(путь в репозитории, содержимое из пакета)]. Списки навыков агентов сюда не входят: их дописывает compare()."""
     if item.get('inline'):
         return sorted(item['inline'].items())
-    if item['kind'] == 'automation':
-        auto = c.load_state('automation.json')   # папка регламента называется по id, известному после создания через API
-        if not auto:
-            sys.exit('регламент ещё не создан на инстансе: сначала python3 scripts/automation_setup.py create --confirmed-by "..."')
-        tdir = os.path.join(c.PACK, item['template'])
-        for name in sorted(os.listdir(tdir)):
-            out.append(('automations/%s/%s' % (auto['folder'], name), open(os.path.join(tdir, name), encoding='utf-8').read()))
-        return out
+    out = []
     for f in item['files']:
         full = os.path.join(c.PACK, f)
         if item.get('generated') and not os.path.exists(full):
@@ -175,35 +170,88 @@ def files_of(item):
         text = open(full, encoding='utf-8').read()
         if item.get('generated') and 'ЗАПОЛНИ' in text:
             sys.exit('в %s остались незаполненные места шаблона (метка «ЗАПОЛНИ») — допиши навык по wizard/3-project.md' % f)
-        text = render_agent(text) if f.endswith('/agent.json') else render(text)
-        out.append((f[len(MANIFEST['strip_prefix']):], text))
+        out.append((repo_path(f), text if item['id'] == 'base' else render(text)))
     return out
 
 
+def agent_paths(item):
+    return ['agents/%s/agent.json' % a for a in item.get('agents') or []]
+
+
+def installed(x):
+    """Элемент стоит в ветке POC (в том числе когда открыта его новая правка: prev — запись о том, что стоит сейчас)."""
+    return x.get('state') in ('merged', 'already') or (x.get('state') == 'opened' and bool(x.get('prev')))
+
+
+def dropped_skills():
+    """Навыки, которые оператор решил не ставить или снял."""
+    s = state()['items']; skills = [i for i in ALL_ITEMS if i['kind'] == 'skill']
+    return {i['name'] for i in skills if s.get(i['id'], {}).get('state') == 'skipped'} - {i['name'] for i in skills if installed(s.get(i['id'], {}))}
+
+
 def compare(g, item, ref=None):
-    """[(путь, 'new'|'same'|'differs', старое, новое)] — относительно ветки ref (по умолчанию ветка POC)."""
-    res = []
+    """[(путь, 'new'|'same'|'stub'|'differs', старое, новое)] — относительно ветки ref (по умолчанию ветка POC).
+    stub — в ветке лежит заготовка из base, элемент её заполняет."""
+    res = []; done = state()['items']
     for path, new in files_of(item):
         old = g.raw(path, ref)
         if old is not None and path.endswith('/role.json'):
             new = merge_role_json(old, new)
-        res.append((path, 'new' if old is None else ('same' if old == new else 'differs'), old, new))
+        if old is not None and item['id'] == 'base':
+            if path.startswith('skills/'):
+                new = old                       # заготовку уже заполнили сведениями проекта: база их не перезаписывает
+            elif path.endswith('/agent.json'):
+                merged = with_skills(new, json.loads(old).get('skills') or [])
+                new = old if json.loads(merged) == json.loads(old) else merged
+        if item['kind'] == 'agent' and path.endswith('/agent.json'):      # свой агент: навыки, которые ему дописали другие элементы, — не расхождение
+            off = dropped_skills()                                        # навык сняли или пропустили — без него агент и должен быть
+            if off & set(json.loads(new).get('skills') or []): new = dump({**json.loads(new), 'skills': [x for x in json.loads(new)['skills'] if x not in off]})
+            new = with_skills(new, [i['name'] for i in ALL_ITEMS if item['name'] in (i.get('agents') or []) and installed(done.get(i['id'], {}))])
+            order = lambda t: {**json.loads(t), 'skills': sorted(json.loads(t).get('skills') or [])}
+            if old is not None and order(old) == order(new): new = old
+        kind = 'new' if old is None else 'same' if old == new else 'stub' if old == base_text(path) and item.get('generated') else 'differs'
+        res.append((path, kind, old, new))
+    for path in agent_paths(item):              # дописать навык агентам, ничего больше в них не трогая
+        old = g.raw(path, ref)
+        if old is None and path not in BASE_FILES:
+            continue                            # своего агента в ветке ещё нет: навык допишется, когда будет ставиться он сам
+        new = with_skills(old if old is not None else base_text(path), [item['name']])
+        res.append((path, 'new' if old is None else 'same' if old == new else 'stub', old, new))
     return res
 
 
-def expected_entity(item):
-    return item['name'].split('/')[-1] if item['kind'] == 'role' else item['name']
+def leftovers(g, item, ref=None):
+    """Что от элемента есть в ветке: [(путь, 'gone', старое, None)] и agent.json, где назван его навык, — уже без него."""
+    import source_switch
+    ref = ref or g.branch
+    st, tree = g.p('GET', '/repository/tree?path=%s&ref=%s&recursive=true&per_page=100' % (q('%ss/%s' % (item['kind'], item['name'])), q(ref)))
+    if st not in (200, 404):
+        sys.exit('ветка %s не читается: HTTP %s' % (ref, st))
+    res = [(x['path'], 'gone', None, None) for x in (tree if st == 200 else []) if x.get('type') == 'blob']
+    for a in source_switch.branch_names(g, ref)['agents'] if item['kind'] == 'skill' else []:
+        path = 'agents/%s/agent.json' % a; old = g.raw(path, ref); meta = json.loads(old or '{}')
+        if item['name'] in (meta.get('skills') or []):
+            res.append((path, 'stub', old, dump({**meta, 'skills': [s for s in meta['skills'] if s != item['name']]})))
+    return res
+
+
+def expected_entities(item):
+    """Имена сущностей, которых вправе коснуться элемент (сверяется с предпросмотром ядра в режиме «вживую»)."""
+    if item['id'] != 'base':
+        return {item['name']} | set(item.get('agents') or [])
+    names = set()
+    for f in item['files']:
+        parts = repo_path(f).split('/')
+        names |= {k['key'] for k in json.load(open(os.path.join(c.PACK, f), encoding='utf-8'))['keys']} if parts[-1] == 'role.json' else {parts[1]}
+    return names
 
 
 def missing_skills(g, item):
-    """Навыки агента или регламента, которых нет в ветке POC."""
-    if item['kind'] == 'agent':
-        need = json.loads(dict(files_of(item))['agents/%s/agent.json' % item['name']]).get('skills') or []
-    elif item['kind'] == 'automation':
-        need = json.load(open(os.path.join(c.PACK, item['template'], 'automation.json'), encoding='utf-8')).get('dispatch_skills') or []
-    else:
+    """Навыки перенесённого агента (keep), которых нет в ветке POC."""
+    if item['kind'] != 'agent':
         return []
-    return [s for s in need if g.raw('skills/%s/skill.json' % s) is None]
+    need = json.loads(dict(files_of(item))['agents/%s/agent.json' % item['name']]).get('skills') or []
+    return [s for s in need if s not in dropped_skills() and g.raw('skills/%s/skill.json' % s) is None]
 
 
 # ------------------------------------------------------------------ проверки
@@ -294,13 +342,14 @@ def ui_preview_steps(branch, item_id, is_live, entity=None):
             '    3. нажать «Проверить без применения». «Сохранить» НЕ нажимать: это переключит инстанс на эту ветку;\n'
             '    4. сказать тебе, что показала проверка: прошла%s — или текст ошибки; затем обновить страницу, чтобы поле вернулось.\n'
             '  Проверка прошла — запиши её:  python3 scripts/mr_rollout.py verify %s --preview-by-operator "<слова оператора>"\n'
-            '  Ошибка — покажи её оператору как ошибку ядра и действуй по wizard/4-methodology.md, раздел 4.7.'
+            '  Ошибка — покажи её оператору как ошибку ядра и действуй по wizard/4-methodology.md, раздел 4.6.'
             % (base, c.UI_ENGINES, branch, c.settings().get('methodology_project'),
                (' и что в списке изменений только «%s»' % entity) if is_live and entity else '', item_id))
 
 
 def check_opened(g, item, s, is_live, by_operator=''):
     """Проверка открытого MR: CI и предпросмотр. Возвращает (можно вливать?, причины отказа)."""
+    allowed = set(s['touches']) if s.get('removing') else expected_entities(item)
     st, mr = g.p('GET', '/merge_requests/%d?include_diverged_commits_count=true' % s['iid'])
     if st != 200:
         return False, ['MR !%s не читается: HTTP %s' % (s['iid'], st)]
@@ -328,7 +377,7 @@ def check_opened(g, item, s, is_live, by_operator=''):
     else:
         pv = preview(s['branch'])
     names = [[x.get('kind'), x.get('name')] for x in pv.get('items') or []]
-    unexpected = [n for n in names if n[1] != expected_entity(item)] if is_live else []
+    unexpected = [n for n in names if n[1] not in allowed] if is_live else []
     put(item['id'], ci=ci, mode='live' if is_live else 'staging',
         preview={'ok': bool(pv.get('ok')), 'sha': pv.get('sha'), 'items': names, 'changes': pv.get('changes'),
                  'warnings': pv.get('warnings'), 'error': pv.get('error'), 'unexpected': unexpected, 'by_operator': pv.get('by_operator')})
@@ -340,11 +389,11 @@ def check_opened(g, item, s, is_live, by_operator=''):
         'прошёл' if pv.get('ok') else 'НЕ ВЫПОЛНЕН' if pv.get('owner_only') else 'НЕ ПРОШЁЛ'))
     if pv.get('owner_only'):
         print('  ' + pv['help'].replace('\n', '\n  '))
-        print('  ' + ui_preview_steps(s['branch'], item['id'], is_live, expected_entity(item)))
+        print('  ' + ui_preview_steps(s['branch'], item['id'], is_live, ', '.join(sorted(allowed))))
     elif pv.get('error'):
         print('  ошибка ядра (дословно): %s' % pv['error'])
         print('  Если ошибка называет файл этого элемента — прочитай её и исправь файл. Если она не соответствует файлу (например, предел длины при коротком тексте) — '
-              'текст не трогай: покажи оператору ответ ядра целиком и предложи пропустить элемент или остановиться.')
+              'текст не трогай: покажи оператору ответ ядра целиком и предложи %s.' % ('остановиться: без базового цикла накат не имеет смысла' if item['id'] == 'base' else 'пропустить элемент или остановиться'))
     if ci in ('failed', 'canceled'):
         ci_details(g)
     warn_once(item['id'], pv.get('warnings'))
@@ -372,17 +421,24 @@ def check_opened(g, item, s, is_live, by_operator=''):
 
 def check_merged(g, item, s, is_live):
     """Сверка после влития: файлы в ветке POC и (вживую) применение инстансом."""
-    bad = [p for p, k, _, _ in compare(g, item) if k != 'same']
-    print('Файлы в ветке POC «%s»: %s' % (g.branch, 'на месте' if not bad else 'РАСХОЖДЕНИЕ: %s' % bad))
+    if s.get('removing') or s.get('state') == 'skipped':
+        bad = [p for p, _, _, _ in leftovers(g, item)]
+        print('Файлы в ветке POC «%s»: %s' % (g.branch, 'элемент снят' if not bad else 'ОСТАЛИСЬ: %s' % bad))
+    else:
+        bad = [p for p, k, _, _ in compare(g, item) if k != 'same']
+        print('Файлы в ветке POC «%s»: %s' % (g.branch, 'на месте' if not bad else 'РАСХОЖДЕНИЕ с пакетом: %s' % bad))
+        if bad:
+            print('  Что разошлось — `diff %s`. Если изменение откатили в GitLab или от него отказались, верни прежний текст или настройку в пакете (HANDOFF.md, «Откатить изменение»); если правка новая — `open %s`.' % (item['id'], item['id']))
     if not getattr(check_merged, 'quiet', False):
         others = []
         for oid, o in state()['items'].items():
-            if oid != item['id'] and oid in ITEMS and o.get('state') in ('merged', 'already') and applicable(ITEMS[oid])[0] and ITEMS[oid]['kind'] != 'automation':
+            if oid != item['id'] and oid in ITEMS and o.get('state') in ('merged', 'already') and applicable(ITEMS[oid])[0]:
                 lost = [p for p, k, _, _ in compare(g, ITEMS[oid]) if k == 'new']
                 if lost: others.append('%s: %s' % (oid, ', '.join(lost)))
         if others:
             print('ВНИМАНИЕ: в ветке POC пропали файлы ранее влитых элементов — %s.' % '; '.join(others))
-            print('  Накат не продолжай. Скажи оператору; вернуть элемент: open <номер> (скрипт соберёт MR заново от свежей ветки POC).')
+            print('  Накат не продолжай. Скажи оператору. Пропали случайно — open <элемент> (скрипт соберёт MR заново от свежей ветки POC); '
+                  'сняли намеренно — remove <элемент> --reason "…": отметит снятым.')
             bad = bad or ['файлы других элементов']
     synced, note = None, 'инстанс эту ветку не читает — подействует после переключения источника'
     if is_live:
@@ -414,15 +470,12 @@ def cmd_plan(_):
         st = names.get(s.get(i['id'], {}).get('state'), 'не начат')
         ok_app, why_na = applicable(i)
         if not ok_app:
-            print('%s  %-30s %-10s не применимо: %s' % (i['id'], i['slug'], '—', why_na)); continue
+            print('%-18s %-10s не применимо: %s' % (i['id'], '—', why_na)); continue
         if not i.get('inline') and i.get('generated') and (not os.path.exists(os.path.join(c.PACK, i['files'][-1])) or 'ЗАПОЛНИ' in open(os.path.join(c.PACK, i['files'][-1]), encoding='utf-8').read()):
-            print('%s  %-30s %-10s навык ещё не составлен (шаг 3 мастера)' % (i['id'], i['slug'], st)); continue
-        if i['kind'] == 'automation' and not c.load_state('automation.json'):
-            where = 'создаётся через API после переключения инстанса (scripts/automation_setup.py), затем MR'
-        else:
-            kinds = {k for _, k, _, _ in compare(g, i)}
-            where = 'в ветке уже есть, содержимое другое' if 'differs' in kinds else ('в ветке уже установлено' if kinds == {'same'} else 'новое')
-        print('%s  %-30s %-10s %s' % (i['id'], i['slug'], st, where))
+            print('%-18s %-10s навык ещё не составлен (шаг 3 мастера)' % (i['id'], st)); continue
+        kinds = {k for _, k, _, _ in compare(g, i)}
+        where = 'в ветке уже есть, содержимое другое' if 'differs' in kinds else ('в ветке уже установлено' if kinds == {'same'} else 'новое')
+        print('%-18s %-10s %s' % (i['id'], st, where))
         print('      зачем: %s' % i['purpose'])
         print('      что изменится: %s' % i['effect'])
 
@@ -446,10 +499,10 @@ def cmd_allow_open(a):
 def cmd_diff(a):
     g = gitlab(); item = ITEMS[a.id]
     for path, kind, old, new in compare(g, item):
-        print('=== %s: %s' % (path, {'new': 'новый файл', 'same': 'без изменений', 'differs': 'изменение существующего в ветке POC'}[kind]))
+        print('=== %s: %s' % (path, {'new': 'новый файл', 'same': 'без изменений', 'stub': 'дополняет базовый цикл', 'differs': 'изменение существующего в ветке POC'}[kind]))
         if kind == 'new':
             print(new)
-        elif kind == 'differs':
+        elif kind in ('differs', 'stub'):
             print(''.join(difflib.unified_diff(old.splitlines(1), new.splitlines(1), 'в ветке POC', 'из пакета', n=2)))
 
 
@@ -462,36 +515,31 @@ def cmd_render(a):
         print('=== %s' % path); print(text)
 
 
-def cmd_open(a):
-    g = gitlab(); item = ITEMS[a.id]; s = state()['items']; cur = s.get(a.id, {})
-    if not any(x['action'] == OPEN_CONSENT for x in c.wizard().get('confirmations', [])):
-        sys.exit('нет согласия оператора на создание merge request-ов: сначала allow-open --confirmed-by "..."')
-    ok_app, why_na = applicable(item)
-    if not ok_app:
-        sys.exit('элемент %s к этому проекту не применим: %s' % (a.id, why_na))
-    notdone = [d for d in item.get('depends', []) if applicable(ITEMS[d])[0] and s.get(d, {}).get('state') not in ('merged', 'already', 'skipped')]
-    if notdone:
-        sys.exit('сначала заверши элементы: %s' % ', '.join(notdone))
-    if item.get('needs_live') and not live():
-        sys.exit('этот элемент ставится только после переключения инстанса на ветку POC: python3 scripts/source_switch.py preview / switch')
-    miss = missing_skills(g, item)
-    if miss:
-        sys.exit('элемент ссылается на навыки, которых нет в ветке POC: %s.\nВарианты для оператора: (1) вернуть пропущенные навыки — open <их номер> и влить; '
-                 '(2) пропустить и этот элемент — skip %s --reason "..."; (3) убрать навык из %s в пакете (methodology/) и повторить open.'
-                 % (', '.join(miss), a.id, 'agent.json агента' if item['kind'] == 'agent' else 'automation.json регламента'))
-    cmp_ = compare(g, item)
-    if all(k == 'same' for _, k, _, _ in cmp_):
-        put(a.id, state='already'); print('в ветке POC уже установлено — MR не нужен'); return
-    foreign = [p for p, k, _, _ in cmp_ if k == 'differs' and not p.endswith('/role.json')]
-    if foreign and not a.replace_confirmed_by and cur.get('state') != 'opened':
-        sys.exit('в ветке POC уже есть эти файлы с другим содержимым: %s. Покажи оператору `diff %s` и повтори с '
-                 '--replace-confirmed-by "<его ответ на ЭТОТ элемент>"' % (', '.join(foreign), a.id))
-    if a.replace_confirmed_by:
-        c.confirm('замена существующих файлов элемента %s в ветке POC' % a.id, a.replace_confirmed_by)
-    branch = MANIFEST['branch_prefix'] + item['id'] + '-' + item['slug']
-    st, opened_mrs = g.p('GET', '/merge_requests?state=opened&source_branch=' + q(branch))
+def standing(cur):
+    """Запись о том, что стоит в ветке сейчас; None, если элемент ещё не ставился. По ней skip возвращает состояние при отказе от правки."""
+    return {k: v for k, v in cur.items() if k != 'prev'} if cur.get('state') in ('merged', 'already') else cur.get('prev')
+
+
+def close_mr(g, s):
+    """Закрывает открытый MR элемента и удаляет его рабочую ветку. Возвращает False, если MR уже влит: закрывать нечего."""
+    st, mr = g.p('GET', '/merge_requests/%d' % s['iid'])
+    if st == 200 and mr.get('state') != 'opened':
+        return mr.get('state') != 'merged'
+    st, _ = g.p('PUT', '/merge_requests/%d' % s['iid'], {'state_event': 'close'})
+    g.p('DELETE', '/repository/branches/' + q(s['branch']))
+    print('открытый MR !%s %s' % (s['iid'], 'закрыт, его ветка удалена' if st < 300 else 'закрыть не удалось (HTTP %s) — закрой в GitLab вручную' % st))
+    return True
+
+
+def propose(g, slug, title, why, effect, item_id, changes, shown):
+    """Рабочая ветка → коммит → MR в ветку POC. changes(ветка) — что в ней ещё надо изменить; shown — то же относительно ветки POC, для описания."""
+    branch = MANIFEST['branch_prefix'] + slug
+    ours = '/merge_requests?state=opened&source_branch=%s&target_branch=%s' % (q(branch), q(g.branch))   # не MR из прежней ветки POC
+    st, opened_mrs = g.p('GET', ours)
+    if st != 200:
+        sys.exit('список merge request-ов не читается: HTTP %s %s — повтори команду' % (st, str(opened_mrs)[:200]))
     st, b = g.p('GET', '/repository/branches/' + q(branch))
-    if st == 200 and not (isinstance(opened_mrs, list) and opened_mrs):
+    if st == 200 and not opened_mrs:
         # ветка осталась от прежнего, уже влитого или закрытого MR этого элемента: в ней старое состояние ветки POC
         g.p('DELETE', '/repository/branches/' + q(branch)); st = 404
         print('  старая рабочая ветка %s удалена и создана заново от свежей ветки POC' % branch)
@@ -499,24 +547,55 @@ def cmd_open(a):
         st, b = g.p('POST', '/repository/branches?branch=%s&ref=%s' % (q(branch), q(g.branch)))
         if st >= 300:
             sys.exit('не удалось создать ветку %s: HTTP %s %s' % (branch, st, str(b)[:200]))
-    actions = [{'action': 'create' if kind == 'new' else 'update', 'file_path': path, 'content': new}
-               for path, kind, _, new in compare(g, item, ref=branch) if kind != 'same']
+    actions = [{'action': 'delete', 'file_path': path} if kind == 'gone' else {'action': 'create' if kind == 'new' else 'update', 'file_path': path, 'content': new}
+               for path, kind, _, new in changes(branch) if kind != 'same']
     if actions:
-        st, r = g.p('POST', '/repository/commits', {'branch': branch, 'commit_message': item['title'] + '\n\n' + item['purpose'], 'actions': actions})
+        st, r = g.p('POST', '/repository/commits', {'branch': branch, 'commit_message': title + '\n\n' + why, 'actions': actions})
         if st >= 300:
             sys.exit('коммит не создан: HTTP %s %s' % (st, str(r)[:300]))
-    st, mrs = g.p('GET', '/merge_requests?state=opened&source_branch=' + q(branch))
+    st, mrs = g.p('GET', ours)
     if st == 200 and mrs:
-        mr = mrs[0]
-    else:
-        desc = ('## Зачем\n%s\n\n## Что изменится\n%s\n\n## Файлы\n%s' % (
-            item['purpose'], item['effect'], '\n'.join('- `%s`' % p for p, _ in files_of(item)))) + FOOTER.format(id=item['id'], n=len(ITEMS))
-        st, mr = g.p('POST', '/merge_requests', {'source_branch': branch, 'target_branch': g.branch, 'title': item['title'],
-                                                 'description': desc, 'remove_source_branch': True})
-        if st >= 300:
-            sys.exit('MR не создан: HTTP %s %s' % (st, str(mr)[:300]))
-    s1 = put(a.id, state='opened', iid=mr['iid'], url=mr['web_url'], branch=branch, sha=mr.get('sha'), ci=None, preview=None)   # до ожиданий
-    ok, why = check_opened(g, item, s1, live())
+        return mrs[0], branch
+    desc = '## Зачем\n%s\n\n## Что изменится\n%s\n\n## Файлы\n%s' % (why, effect, '\n'.join('- `%s`' % p for p, k, _, _ in shown if k != 'same')) + FOOTER.format(id=item_id)
+    st, mr = g.p('POST', '/merge_requests', {'source_branch': branch, 'target_branch': g.branch, 'title': title, 'description': desc, 'remove_source_branch': True})
+    if st >= 300:
+        sys.exit('MR не создан: HTTP %s %s' % (st, str(mr)[:300]))
+    return mr, branch
+
+
+def cmd_open(a):
+    g = gitlab(); item = ITEMS[a.id]; s = state()['items']; cur = s.get(a.id, {})
+    if a.why.strip():        # правка уже стоящего элемента: в истории ветки должно быть видно, что и зачем изменили
+        item = {**item, 'title': a.why.strip()[:120], 'purpose': a.why.strip()}
+    if not any(x['action'] == OPEN_CONSENT for x in c.wizard().get('confirmations', [])):
+        sys.exit('нет согласия оператора на создание merge request-ов: сначала allow-open --confirmed-by "..."')
+    ok_app, why_na = applicable(item)
+    if not ok_app:
+        sys.exit('элемент %s к этому проекту не применим: %s' % (a.id, why_na))
+    if cur.get('state') == 'opened' and cur.get('removing'):
+        sys.exit('открыт MR !%s на снятие этого элемента: влей его (merge) или откажись (skip %s --reason "…")' % (cur.get('iid'), a.id))
+    is_live = live()                            # не читается — останавливаемся до того, как что-то создано
+    notdone = [d for d in item.get('depends', []) if applicable(ITEMS[d])[0] and not installed(s.get(d, {})) and s.get(d, {}).get('state') != 'skipped']
+    if notdone:
+        sys.exit('сначала заверши элементы: %s' % ', '.join(notdone))
+    miss = missing_skills(g, item)
+    if miss:
+        sys.exit('элемент ссылается на навыки, которых нет в ветке POC: %s.\nВарианты для оператора: (1) перенести и эти навыки — keep skill <имя>; '
+                 '(2) не переносить и этого агента — skip %s --reason "...".' % (', '.join(miss), a.id))
+    cmp_ = compare(g, item)
+    if all(k == 'same' for _, k, _, _ in cmp_):
+        if cur.get('state') == 'opened': close_mr(g, cur)
+        put(a.id, state='already', prev=None); print('в ветке POC уже установлено — MR не нужен'); return
+    foreign = [p for p, k, _, _ in cmp_ if k == 'differs' and not p.endswith('/role.json')]
+    if foreign and not a.replace_confirmed_by and cur.get('state') != 'opened':
+        sys.exit('в ветке POC уже есть эти файлы с другим содержимым: %s. Покажи оператору `diff %s` и повтори с '
+                 '--replace-confirmed-by "<его ответ на ЭТОТ элемент>"' % (', '.join(foreign), a.id))
+    if a.replace_confirmed_by:
+        c.confirm('замена существующих файлов элемента %s в ветке POC' % a.id, a.replace_confirmed_by)
+    mr, branch = propose(g, item['id'] if item['id'] == item['slug'] else item['id'] + '-' + item['slug'], item['title'],
+                         item['purpose'], item['effect'], item['id'], lambda ref: compare(g, item, ref=ref), cmp_)
+    s1 = put(a.id, state='opened', iid=mr['iid'], url=mr['web_url'], branch=branch, sha=mr.get('sha'), ci=None, preview=None, removing=None, removed=None, prev=standing(cur))   # до ожиданий
+    ok, why = check_opened(g, item, s1, is_live)
     print('\n' + merge_hint(a.id, s1) if ok else '\nВливать НЕЛЬЗЯ: %s.' % '; '.join(why))
     sys.exit(0 if ok else 1)
 
@@ -527,8 +606,8 @@ def cmd_verify(a):
         is_live = live(); bad = []; check_merged.quiet = True
         for i in ALL_ITEMS:
             s = state()['items'].get(i['id']) or {}
-            if s.get('state') in ('merged', 'already'):
-                print('--- %s %s' % (i['id'], i['slug']))
+            if s.get('state') in ('merged', 'already') and applicable(i)[0]:
+                print('--- %s' % i['id'])
                 if not check_merged(g, i, s, is_live): bad.append(i['id'])
         print('\nСверка всех влитых элементов: %s' % ('расхождений нет' if not bad else 'НЕ в порядке: %s' % ', '.join(bad)))
         sys.exit(1 if bad else 0)
@@ -536,20 +615,22 @@ def cmd_verify(a):
     if s.get('state') == 'opened':
         ok, why = check_opened(g, item, s, live(), getattr(a, 'preview_by_operator', ''))
         print('\n' + merge_hint(a.id, s) if ok else '\nВливать НЕЛЬЗЯ: %s.' % '; '.join(why)); sys.exit(0 if ok else 1)
-    if s.get('state') in ('merged', 'already'):
+    if s.get('state') in ('merged', 'already') or s.get('removed'):
         sys.exit(0 if check_merged(g, item, s, live()) else 1)
     sys.exit('элемент %s в состоянии «%s» — проверять нечего' % (a.id, s.get('state', 'не начат')))
 
 
 def cmd_merge(a):
     g = gitlab(); item = ITEMS[a.id]; s = state()['items'].get(a.id) or {}; is_live = live()
-    if s.get('state') == 'merged':
-        print('элемент уже влит — выполняю сверку'); sys.exit(0 if check_merged(g, item, s, is_live) else 1)
+    if s.get('state') == 'merged' or s.get('removed'):
+        print('элемент уже %s — выполняю сверку' % ('снят' if s.get('removed') else 'влит')); sys.exit(0 if check_merged(g, item, s, is_live) else 1)
     if s.get('state') != 'opened':
         sys.exit('элемент %s не открыт (сейчас: %s) — сначала open' % (a.id, s.get('state', 'не начат')))
     if not (a.confirmed_by or '').strip():
         sys.exit('нужен дословный ответ оператора на вопрос о влитии ЭТОГО элемента: --confirmed-by "..."')
     st, mr = g.p('GET', '/merge_requests/%d?include_diverged_commits_count=true' % s['iid'])
+    if st != 200:
+        sys.exit('MR !%s не читается: HTTP %s %s. Ничего не влито — повтори команду.' % (s['iid'], st, str(mr)[:200]))
     if mr.get('state') != 'merged':
         pv = s.get('preview') or {}
         problems = []
@@ -569,72 +650,107 @@ def cmd_merge(a):
                      % (st, str(r)[:160], s['iid'], s.get('url')))
         if st >= 300:
             sys.exit('GitLab отклонил влитие: HTTP %s %s. Ничего не влито, согласие в журнал не записано. Выполни `verify %s` и повтори.' % (st, str(r)[:200], a.id))
-        c.confirm('влитие элемента %s (%s), MR !%s%s' % (a.id, item['slug'], s['iid'], ' — ВЖИВУЮ' if is_live else ''), a.confirmed_by)
+        c.confirm('влитие элемента %s (%s), MR !%s%s' % (a.id, item['title'], s['iid'], ' — ВЖИВУЮ' if is_live else ''), a.confirmed_by)
     else:
         pv = s.get('preview') or {}
         unchecked = []
         if s.get('ci') not in ('success', 'none', 'skipped'): unchecked.append('проверка репозитория (CI): %s' % s.get('ci'))
         if not pv.get('ok') or pv.get('sha') != mr.get('sha'): unchecked.append('нет успешного предпросмотра ядром для влитого коммита')
-        c.confirm('влитие элемента %s (%s) выполнено оператором в GitLab, MR !%s' % (a.id, item['slug'], s['iid']), a.confirmed_by)
+        c.confirm('влитие элемента %s (%s) выполнено оператором в GitLab, MR !%s' % (a.id, item['title'], s['iid']), a.confirmed_by)
         print('MR уже влит в GitLab — выполняю сверку')
         if unchecked:
             note = 'элемент %s влит оператором вручную при непройденной проверке: %s' % (a.id, '; '.join(unchecked))
             c.note_decision(4, note)
             print('ВНИМАНИЕ: %s. Это записано в журнал и попадёт в итог. Скажи оператору прямо, что влитое не проверено.' % note)
-    s = put(a.id, state='merged', confirmed_by=a.confirmed_by)   # до ожидания применения
-    print('Влито: %s' % item['title'])
+    if s.get('removing'):
+        put(a.id, state='skipped', reason=s['removing'], confirmed_by=a.confirmed_by, removing=None, prev=None, removed=True, files_ok=None, synced=None)
+        c.note_decision(4, 'элемент %s (%s) снят: %s' % (a.id, item['title'], s['removing']))
+        print('Влито снятие элемента %s. Вернуть позже: open %s.' % (a.id, a.id))
+    else:
+        s = put(a.id, state='merged', confirmed_by=a.confirmed_by, prev=None)   # до ожидания применения
+        print('Влито: %s' % item['title'])
     sys.exit(0 if check_merged(g, item, s, is_live) else 1)
 
 
 def consequences(item):
     """Что значит пропуск элемента — строками для оператора."""
-    out = []
-    if item['kind'] == 'role':
-        out.append('правила этой роли на инстансе после переключения останутся ПРЕЖНИМИ: ядро не трогает роль, которой нет в ветке.')
-    elif item['kind'] in ('skill', 'agent'):
-        out.append('%s «%s» на инстанс не попадёт; одноимённый прежний после переключения будет выключен.' % ('навык' if item['kind'] == 'skill' else 'агент', item['name']))
-    refs = []
-    for o in ALL_ITEMS:
-        if o['id'] == item['id'] or o['kind'] == 'automation' or o.get('inline') or not applicable(o)[0]:
-            continue
-        try:
-            if any(('`%s`' % expected_entity(item)) in txt or ('"%s"' % item['name']) in txt for _, txt in files_of(o)): refs.append(o['id'])
-        except SystemExit:
-            pass
-    if refs:
-        out.append('на него ссылаются тексты элементов: %s — агенты будут отсылаться к тому, чего нет.' % ', '.join(refs))
-    dependents = [i['id'] for i in ALL_ITEMS if item['id'] in i.get('depends', [])]
-    if dependents:
-        out.append('от него зависят элементы: %s — без него они не откроются.' % ', '.join(dependents))
-    if item.get('core'):
-        out.append('ЭТО БАЗОВЫЙ ЭЛЕМЕНТ. ' + (item.get('core_note') or 'На него опираются остальные тексты.') +
-                   ' Переключение инстанса без него скрипт выполнит только по отдельному подтверждению оператора.')
+    if item['id'] == 'base':
+        return ['без базового цикла ставить нечего: в ветке не будет ни агентов, ни маршрута, остальные элементы не откроются.']
+    out = ['%s «%s» на инстанс не попадёт; одноимённый прежний после переключения будет выключен.' % ('агент' if item['kind'] == 'agent' else 'навык', item['name'])]
+    if item['id'] == 'project':
+        out = ['агенты останутся с заготовкой: о проекте им ничего не известно, всё будут узнавать заново в каждом деле.']
+    elif item['id'] == 'gitlab':
+        out.append('менять код агентам будет нечем: дела будут кончаться спецификацией и ответом.')
+    need = [i['id'] for i in ALL_ITEMS if item['id'] in i.get('depends', [])]
+    if need:
+        out.append('без него не поставить: %s.' % ', '.join(need))
     return out
 
 
 def cmd_skip(a):
-    item = ITEMS[a.id]; cons = consequences(item)
-    if a.dry_run or (item.get('core') and not (a.after_warning or '').strip()):
-        print('Пропуск элемента %s (%s) — что это значит:' % (a.id, item['slug']))
+    item = ITEMS[a.id]; cons = consequences(item); s = state()['items'].get(a.id) or {}
+    done = 'MR !%s уже влит в GitLab — отказываться поздно. Запиши влитие: merge %s --confirmed-by "…"; снять элемент — потом, remove' % (s.get('iid'), a.id)
+    if s.get('state') == 'opened' and s.get('prev'):        # отказ от правки: сам элемент остаётся
+        print('MR !%s закроется, элемент %s останется таким, какой он в ветке POC сейчас.' % (s['iid'], a.id))
+        if a.dry_run:
+            print('Ничего не сделано: это только показ последствий.'); return
+        if not (a.reason or '').strip():
+            sys.exit('нужна причина словами оператора: --reason "..."')
+        if not close_mr(gitlab(), s): sys.exit(done)
+        put(a.id, **{**{k: None for k in s}, **s['prev']})
+        c.note_decision(4, 'изменение элемента %s (%s) отклонено: %s' % (a.id, item['title'], a.reason))
+        if not s.get('removing'):
+            print('Верни прежний текст или настройку в пакете: иначе verify покажет расхождение, а следующий open принесёт эту же правку. По `diff %s`: строки «+» убери, строки «-» верни; проверка — `verify %s`: «на месте».' % (a.id, a.id))
+        return
+    if s.get('state') in ('merged', 'already'):
+        sys.exit('элемент уже стоит в ветке POC. Снять его — remove %s --reason "…"' % a.id if a.id not in ('base', 'project') else 'элемент уже стоит в ветке POC; %s не снимается' % a.id)
+    if a.dry_run or a.id == 'base':
+        print('Пропуск элемента %s — что это значит:' % a.id)
         for x in cons: print('  - ' + x)
         if a.dry_run:
             print('Ничего не пропущено: это только показ последствий.'); return
-        sys.exit('Базовый элемент пропускается только после того, как оператор услышал это предупреждение. Зачитай его и повтори:\n'
-                 '  skip %s --reason "<причина>" --after-warning "<ответ оператора на предупреждение>"' % a.id)
+        sys.exit('Базовый цикл не пропускается. Оператор от него отказался — остановись на шаге 4 (step 4 partial).')
     if not (a.reason or '').strip():
         sys.exit('нужна причина словами оператора: --reason "..."')
-    g = gitlab(); s = state()['items'].get(a.id) or {}
-    if s.get('state') == 'merged':
-        sys.exit('элемент уже влит — пропустить нельзя; откат делается отдельным merge request-ом (Revert в GitLab)')
-    if s.get('state') == 'opened':
-        st, r = g.p('PUT', '/merge_requests/%d' % s['iid'], {'state_event': 'close'})
-        g.p('DELETE', '/repository/branches/' + q(s['branch']))
-        print('открытый MR !%s %s' % (s['iid'], 'закрыт, его ветка удалена' if st < 300 else 'закрыть не удалось (HTTP %s) — закрой в GitLab вручную' % st))
+    if s.get('state') == 'opened' and not close_mr(gitlab(), s): sys.exit(done)
     put(a.id, state='skipped', reason=a.reason)
-    c.note_decision(4, 'элемент %s (%s) пропущен: %s%s' % (a.id, item['slug'], a.reason, ('; предупреждение о базовом элементе зачитано, ответ: ' + a.after_warning) if item.get('core') else ''))
+    c.note_decision(4, 'элемент %s (%s) пропущен: %s' % (a.id, item['title'], a.reason))
     print('Что это значит:')
     for x in cons: print('  - ' + x)
     print('элемент %s пропущен. Вернуть позже: open %s.' % (a.id, a.id))
+
+
+def cmd_remove(a):
+    """Снять стоящий навык или агента. Кнопка Revert в GitLab для этого не годится: следующие элементы правили те же списки навыков, и откат упирается в конфликт."""
+    g = gitlab(); item = ITEMS[a.id]; s = state()['items']; cur = s.get(a.id, {}); reason = (a.reason or '').strip()
+    if a.id in ('base', 'project'):
+        sys.exit('%s не снимается: %s' % (a.id, 'без него цикла нет. Вернуть прежнюю методологию целиком — source_switch.py rollback' if a.id == 'base' else
+                                          'на навык project опираются все агенты. Неверное в нём правь и проводи open project'))
+    if not reason:
+        sys.exit('нужна причина словами оператора: --reason "..."')
+    if cur.get('state') == 'opened' and not cur.get('removing'):
+        sys.exit('у элемента открыт MR !%s — сначала влей его или откажись: skip %s --reason "…"' % (cur.get('iid'), a.id))
+    is_live = live(); left = leftovers(g, item)
+    if not left:
+        s1 = put(a.id, state='skipped', reason=reason, removing=None, prev=None, removed=True, files_ok=None, synced=None)
+        c.note_decision(4, 'элемент %s (%s) снят: %s' % (a.id, item['title'], reason))
+        print('В ветке POC его уже нет — отмечен снятым. Вернуть позже: open %s.' % a.id); sys.exit(0 if check_merged(g, item, s1, is_live) else 1)
+    agents = [p.split('/')[1] for p, k, _, _ in left if k == 'stub']
+    what = ('навык «%s» исчезнет, из списка навыков он уйдёт у агентов: %s' % (item['name'], ', '.join(agents) or 'ни у кого не числился')) if item['kind'] == 'skill' else 'агент «%s» исчезнет' % item['name']
+    print('Что изменится: %s.' % what)
+    if item['kind'] == 'agent':
+        print('Строку маршрута о нём в planner_rules.md убери правкой элемента base до влития: иначе планировщик будет звать агента, которого нет.')
+    mr, branch = propose(g, 'remove-' + item['id'], 'Снять: %s' % item['name'], reason, what[0].upper() + what[1:] + '.', item['id'], lambda ref: leftovers(g, item, ref), left)
+    s1 = put(a.id, state='opened', iid=mr['iid'], url=mr['web_url'], branch=branch, sha=mr.get('sha'), ci=None, preview=None,
+             removing=reason, touches=sorted({item['name'], *agents}), prev=standing(cur))
+    ok, why = check_opened(g, item, s1, is_live)
+    print('\n' + merge_hint(a.id, s1) if ok else '\nВливать НЕЛЬЗЯ: %s.' % '; '.join(why))
+    sys.exit(0 if ok else 1)
+
+
+def unconfirmed(x):
+    """Снятие влито, но сверка оборвалась: применил ли его инстанс, не известно."""
+    return bool(x.get('removed')) and (not x.get('files_ok') or x.get('synced') is False)
 
 
 def cmd_status(_):
@@ -642,16 +758,25 @@ def cmd_status(_):
     names = {'opened': 'открыт MR', 'merged': 'влит', 'already': 'уже был', 'skipped': 'пропущен'}
     if state().get('merge_by_operator'):
         print('Влитие: у токена мастера нет права влития в ветку POC — кнопку Merge нажимает оператор.')
+    old = {k: s[k] for k in c.old_rollout(s)}
+    if old:
+        print('Накат сделан прежней версией пакета, элементов: %d. Новый состав поверх него не ставится (CHANGES.md, запись 2026.12.22).' % len(old))
+        for k, x in sorted(old.items()):
+            print('%-18s %-10s %s' % (k, names.get(x.get('state'), x.get('state')), x.get('url', '')))
+        return
     for i in ALL_ITEMS:
         x = s.get(i['id'], {}); st = x.get('state')
         extra = x.get('url', '')
-        if st == 'skipped': extra = 'причина: %s' % x.get('reason', '')
+        if st == 'skipped': extra = 'причина: %s' % x.get('reason', '') + ('  (снятие не подтверждено — выполни verify %s)' % i['id'] if unconfirmed(x) else '')
         if st == 'merged' and x.get('files_ok') is None: extra += '  (сверка не завершена — выполни verify %s)' % i['id']
         if st == 'merged' and x.get('synced') is False: extra += '  (инстанс не применил — выполни verify %s)' % i['id']
         ok_app, why_na = applicable(i)
         if not ok_app and not st:
-            print('%s  %-30s %-10s %s' % (i['id'], i['slug'], 'не нужно', why_na)); continue
-        print('%s  %-30s %-10s %s' % (i['id'], i['slug'], names.get(st, 'не начат'), extra))
+            print('%-18s %-10s %s' % (i['id'], 'не нужно', why_na)); continue
+        if st == 'opened' and x.get('prev'): extra += '  (%s; действует прежнее)' % ('снятие элемента' if x.get('removing') else 'правка стоящего элемента')
+        print('%-18s %-10s %s' % (i['id'], names.get(st, 'не начат'), extra))
+    for k in sorted(k for k, x in s.items() if k not in ITEMS and x.get('state') != 'skipped'):
+        print('%-18s %-10s записи о нём в methodology/project/rollout.json больше нет. Верни её; снять элемент — remove %s --reason "…", потом убирай запись' % (k, names.get(s[k].get('state')), k))
 
 
 def cmd_confirmations(_):
@@ -664,10 +789,11 @@ def cmd_keep(a):
     if not (a.confirmed_by or '').strip():
         sys.exit('нужен дословный ответ оператора о ЭТОМ навыке или агенте: --confirmed-by "..."')
     g = gitlab()
-    before = c.load_state('source_before.json')
-    cfg = (before or {}).get('config') or (c.load_state('prompt_source.json') or {}).get('config') or {}
+    # Откуда брать: то, что инстанс читает сейчас; если он уже на ветке POC — то, что читал до переключения.
+    import source_switch
+    cfg = (c.load_state('source_before.json') or {}).get('config') or {} if live() else source_switch.current(c.Gina())[0]
     if not cfg.get('project') or not cfg.get('branch'):
-        sys.exit('не известно, какую ветку инстанс читал до установки: выполни python3 scripts/access_check.py --only gina и повтори')
+        sys.exit('не известно, откуда переносить: у инстанса не указаны репозиторий и ветка методологии (python3 scripts/source_switch.py show)')
     if cfg.get('branch') == g.branch and (cfg.get('project') or '').strip('/') == g.project:
         sys.exit('источник «до установки» не сохранён: инстанс уже читает ветку POC')
     folder = '%ss/%s' % (a.kind, a.name); pid = q((cfg['project'] or '').strip('/'))
@@ -690,7 +816,7 @@ def cmd_keep(a):
     extra['items'].append({'id': kid, 'kind': a.kind, 'name': a.name, 'slug': 'keep-%s-%s' % (a.kind, a.name), 'kept': True, 'depends': [], 'inline': inline,
                            'title': 'POC %s: перенос действующего %sа %s без изменений' % (kid, what, a.name),
                            'purpose': 'Оператор попросил сохранить %s «%s», который действует на инстансе сейчас. Текст взят из %s@%s как есть; мастер его не менял и не оценивал.'
-                                      % (what, a.name, cfg['project'], cfg['branch']),
+                                      % (what + ('а' if a.kind == 'agent' else ''), a.name, cfg['project'], cfg['branch']),
                            'effect': 'В ветке POC появится %s %s; после переключения инстанса он останется включённым.' % (what, a.name)})
     c.save_state('rollout_extra.json', extra)
     c.confirm('перенос действующего %sа «%s» в ветку POC без изменений' % (what, a.name), a.confirmed_by)
@@ -738,13 +864,22 @@ if __name__ == '__main__':
     sub.add_parser('preview-branch').add_argument('branch')
     p = sub.add_parser('keep'); p.add_argument('kind', choices=['skill', 'agent']); p.add_argument('name'); p.add_argument('--confirmed-by', default='')
     p = sub.add_parser('branches'); p.add_argument('--delete', action='store_true'); p.add_argument('--confirmed-by', default='')
-    for name in ('render', 'diff', 'open', 'verify', 'merge', 'skip'):
+    for name in ('render', 'diff', 'open', 'verify', 'merge', 'skip', 'remove'):
         p = sub.add_parser(name); p.add_argument('id', choices=sorted(ITEMS) + (['all'] if name == 'verify' else []))
-        if name == 'open': p.add_argument('--replace-confirmed-by', default='')
+        if name == 'open': p.add_argument('--replace-confirmed-by', default=''); p.add_argument('--why', default='')
         if name == 'verify': p.add_argument('--preview-by-operator', default='')
         if name == 'merge': p.add_argument('--confirmed-by', default='')
-        if name == 'skip': p.add_argument('--reason', default=''); p.add_argument('--dry-run', action='store_true'); p.add_argument('--after-warning', default='')
+        if name in ('skip', 'remove'): p.add_argument('--reason', default='')
+        if name == 'skip': p.add_argument('--dry-run', action='store_true')
     a = ap.parse_args()
-    {'plan': cmd_plan, 'allow-open': cmd_allow_open, 'diff': cmd_diff, 'open': cmd_open, 'verify': cmd_verify, 'merge': cmd_merge,
-     'skip': cmd_skip, 'status': cmd_status, 'confirmations': cmd_confirmations, 'preview-branch': cmd_preview_branch,
-     'keep': cmd_keep, 'branches': cmd_branches, 'render': cmd_render}[a.cmd](a)
+    foreign = c.old_rollout(state()['items'])
+    if foreign and a.cmd not in ('confirmations', 'branches', 'status', 'preview-branch', 'render'):
+        sys.exit('Накат в ветку «%s» начат прежней версией пакета (элементов с прежними номерами: %d). С версии 2026.12.22 состав методологии другой, '
+                 'поверх прежнего он не ставится.\nПорядок перехода — в CHANGES.md, запись 2026.12.22: новая ветка POC и накат заново (базовый цикл и особенности проекта). '
+                 'Прежняя ветка остаётся, работающий инстанс до переключения не меняется.' % (c.settings().get('poc_branch'), len(foreign)))
+    try:
+        {'plan': cmd_plan, 'allow-open': cmd_allow_open, 'diff': cmd_diff, 'open': cmd_open, 'verify': cmd_verify, 'merge': cmd_merge,
+         'skip': cmd_skip, 'remove': cmd_remove, 'status': cmd_status, 'confirmations': cmd_confirmations, 'preview-branch': cmd_preview_branch,
+         'keep': cmd_keep, 'branches': cmd_branches, 'render': cmd_render}[a.cmd](a)
+    except RuntimeError as e:                    # GitLab не отдал файл или дерево ветки
+        sys.exit('%s. Повтори команду.' % e)

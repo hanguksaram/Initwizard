@@ -171,14 +171,6 @@ def check_optional():
             add('PostgreSQL', 'подключение', 'WARN', 'не подключается (%s) — проверь PG_DSN в db.env' % type(e).__name__)
     else:
         add('PostgreSQL', 'подключение', 'MISS', 'не задано: сторож возьмёт очередь и дела из логов и API')
-    ch = c.load_env('clickhouse.env')
-    if ch.get('CH_URL'):
-        import base64
-        auth = base64.b64encode(('%s:%s' % (ch.get('CH_USER', ''), ch.get('CH_PASSWORD', ''))).encode()).decode()
-        st, d = c.http('GET', ch['CH_URL'].rstrip('/') + '/?query=SELECT%201', {'Authorization': 'Basic ' + auth}, timeout=15)
-        add('ClickHouse', 'подключение', 'OK' if st == 200 else 'WARN', 'HTTP %s' % st)
-    else:
-        add('ClickHouse', 'подключение', 'MISS', 'не задано: раздел «токены по делам» сторож пропустит')
     n = c.load_env('notify.env')
     kind = (n.get('NOTIFY_KIND') or 'none').lower()
     if kind == 'telegram':

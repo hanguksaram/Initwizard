@@ -1,310 +1,153 @@
 {
- "schema": "gina-poc-rollout/v2",
+ "schema": "gina-rollout/v3",
  "branch_prefix": "poc-mr/",
- "strip_prefix": "methodology/files/",
- "skill_features": {
-  "gitlab": "gitlab",
-  "jira": "jira",
-  "build-watch": "gitlab",
-  "code-conventions": "code_conventions",
-  "product-ui": "product_ui",
-  "development-and-testing": "gitlab"
- },
+ "note": "Один элемент — один merge request в новую ветку. Первый — base: базовый агентский цикл, одинаковый для любого проекта. Остальные добавляют к нему особенности проекта, базу не переписывая: каждый приносит один навык и дописывает его в список навыков названных агентов (поле agents). feature — элемент ставится, только если признак включён в журнале мастера; generated — навык составляет мастер на шаге 3 по шаблону.",
  "features": {
-  "gitlab": "у инстанса есть прокси к GitLab",
-  "jira": "у инстанса есть прокси к Jira",
+  "gitlab": "у инстанса есть подключение к GitLab",
+  "jira": "у инстанса есть подключение к Jira",
   "code_conventions": "на шаге 3 составлен навык code-conventions",
   "product_ui": "на шаге 3 составлен навык product-ui"
  },
- "note": "Один элемент = один MR в ветку POC. Элемент с полем feature ставится, только если признак включён в журнале мастера (scripts/wizard_state.py feature …). Элементы generated составляет мастер на шаге 3 из шаблонов methodology/templates/. Порядок: навыки → правила исполнителя → агенты → правила планировщика, диспетчера, завершения → [переключение инстанса на ветку POC] → регламент. Поле core отмечает элементы, на которые опираются остальные тексты: их пропуск скрипт сопровождает предупреждением. Условные части текстов описаны в scripts/mr_rollout.py (функция render).",
  "items": [
   {
-   "id": "01",
-   "slug": "skill-project",
+   "id": "base",
+   "kind": "base",
+   "name": "базовый цикл",
+   "slug": "base",
+   "core": true,
+   "depends": [],
+   "files": [
+    "methodology/base/roles/feature-lead/role.json",
+    "methodology/base/roles/feature-lead/planner_rules.md",
+    "methodology/base/roles/worker/role.json",
+    "methodology/base/roles/worker/worker_rules.md",
+    "methodology/base/roles/delivery-lead/role.json",
+    "methodology/base/roles/dispatcher/role.json",
+    "methodology/base/roles/dispatcher/chooser_rules.md",
+    "methodology/base/agents/analyst/agent.json",
+    "methodology/base/agents/analyst/system-prompt.md",
+    "methodology/base/agents/developer/agent.json",
+    "methodology/base/agents/developer/system-prompt.md",
+    "methodology/base/agents/reviewer/agent.json",
+    "methodology/base/agents/reviewer/system-prompt.md",
+    "methodology/base/agents/tester/agent.json",
+    "methodology/base/agents/tester/system-prompt.md",
+    "methodology/base/skills/project/skill.json",
+    "methodology/base/skills/project/SKILL.md"
+   ],
+   "title": "Базовый агентский цикл: спецификация — сделать — прочитать — проверить",
+   "purpose": "Четыре агента с одной обязанностью у каждого (analyst — что должно получиться, developer — сделать, reviewer — прочитать изменение, tester — запустить и довести до конца), маршрут для планировщика и общие правила. Любое изменение продукта начинается со спецификации. Не зависит от проекта и стека.",
+   "effect": "В ветке появятся четыре агента, правила планировщика, исполнителя и распределителя просьб и заготовка навыка project. Прежние базовые инструкции ролей, пришедшие с анклавом, после переключения сменятся встроенными инструкциями платформы; модели и пределы ролей не меняются."
+  },
+  {
+   "id": "project",
    "kind": "skill",
    "name": "project",
-   "files": [
-    "methodology/files/skills/project/skill.json",
-    "methodology/files/skills/project/SKILL.md"
+   "slug": "project",
+   "generated": true,
+   "depends": [
+    "base"
    ],
-   "title": "POC 01: навык project — паспорт и карта проекта",
-   "purpose": "Даёт агентам сведения о проекте, собранные на шаге 3 мастера: что это за продукт, где код, ветки, сборки, стенды, задачи, люди. Составлен мастером по ответам оператора и результатам анализа.",
-   "effect": "В ветке POC появится навык project.",
-   "depends": [],
-   "generated": true
+   "agents": [],
+   "files": [
+    "methodology/project/skills/project/skill.json",
+    "methodology/project/skills/project/SKILL.md"
+   ],
+   "title": "Особенности проекта: паспорт",
+   "purpose": "Заменяет заготовку навыка project сведениями, собранными на шаге 3: продукт, код, проверки, ветки, люди, что запрещено.",
+   "effect": "Агенты перестанут узнавать это заново в каждом деле."
   },
   {
-   "id": "02",
-   "slug": "skill-gitlab",
+   "id": "gitlab",
    "kind": "skill",
    "name": "gitlab",
-   "files": [
-    "methodology/files/skills/gitlab/skill.json",
-    "methodology/files/skills/gitlab/SKILL.md"
+   "slug": "gitlab",
+   "feature": "gitlab",
+   "depends": [
+    "base"
    ],
-   "title": "POC 02: навык gitlab — работа с GitLab через прокси Gina",
-   "purpose": "Учит агента ходить в GitLab без токена, находить репозиторий по точному пути, оформлять merge request и честно читать статус сборки.",
-   "effect": "В ветке POC появится навык gitlab.",
-   "depends": [],
-   "feature": "gitlab"
+   "agents": [
+    "analyst",
+    "developer",
+    "reviewer",
+    "tester"
+   ],
+   "files": [
+    "methodology/modules/skills/gitlab/skill.json",
+    "methodology/modules/skills/gitlab/SKILL.md"
+   ],
+   "title": "Особенности проекта: код в GitLab",
+   "purpose": "Учит агентов предлагать изменения merge request-ом, читать и ждать пайплайн, вливать принятое или передавать его человеку.",
+   "effect": "Появится навык gitlab; он добавится в список навыков всех агентов."
   },
   {
-   "id": "03",
-   "slug": "skill-jira",
+   "id": "jira",
    "kind": "skill",
    "name": "jira",
-   "files": [
-    "methodology/files/skills/jira/skill.json",
-    "methodology/files/skills/jira/SKILL.md"
+   "slug": "jira",
+   "feature": "jira",
+   "depends": [
+    "base"
    ],
-   "title": "POC 03: навык jira — задачи в Jira через прокси Gina",
-   "purpose": "Учит агента читать задачу целиком, оставлять комментарии и делать только разрешённые переходы статусов (не закрывать задачи за человека).",
-   "effect": "В ветке POC появится навык jira.",
-   "depends": [],
-   "feature": "jira"
+   "agents": [
+    "analyst",
+    "developer",
+    "reviewer",
+    "tester"
+   ],
+   "files": [
+    "methodology/modules/skills/jira/skill.json",
+    "methodology/modules/skills/jira/SKILL.md"
+   ],
+   "title": "Особенности проекта: задачи в Jira",
+   "purpose": "Учит агентов читать задачу целиком, комментировать её и менять статус только разрешённым переходом.",
+   "effect": "Появится навык jira; он добавится в список навыков всех агентов."
   },
   {
-   "id": "04",
-   "slug": "skill-team-communication",
-   "kind": "skill",
-   "name": "team-communication",
-   "files": [
-    "methodology/files/skills/team-communication/skill.json",
-    "methodology/files/skills/team-communication/SKILL.md"
-   ],
-   "title": "POC 04: навык team-communication — вопросы и итоги людям",
-   "purpose": "Задаёт правила общения: отвечать в ту же ветку разговора, один конкретный вопрос, итог со ссылками и статусом проверок.",
-   "effect": "В ветке POC появится навык team-communication.",
-   "depends": []
-  },
-  {
-   "id": "05",
-   "slug": "skill-sdlc-workflow",
-   "kind": "skill",
-   "name": "sdlc-workflow",
-   "files": [
-    "methodology/files/skills/sdlc-workflow/skill.json",
-    "methodology/files/skills/sdlc-workflow/SKILL.md"
-   ],
-   "title": "POC 05: навык sdlc-workflow — слова и порядок шагов работы",
-   "purpose": "Объясняет слова платформы (дело, заход, стол дела, входящее), говорит, чего в этой установке нет, и описывает вход, выход и критерий готовности каждого шага: разбор, реализация, ревью, передача человеку. Базовый элемент: на него ссылаются правила ролей и агенты.",
-   "effect": "В ветке POC появится навык sdlc-workflow.",
-   "depends": [],
-   "core": true,
-   "core_note": "Без него агентам неоткуда узнать порядок шагов, форму плана и вердикта и слова платформы."
-  },
-  {
-   "id": "06",
-   "slug": "skill-development-and-testing",
-   "kind": "skill",
-   "name": "development-and-testing",
-   "files": [
-    "methodology/files/skills/development-and-testing/skill.json",
-    "methodology/files/skills/development-and-testing/SKILL.md"
-   ],
-   "title": "POC 06: навык development-and-testing — проверка правок",
-   "purpose": "Говорит, откуда брать проверки репозитория, что можно запускать и ставить в общем поде исполнителя, как отличить свою красную сборку от общей и что делать, когда проверить не удалось. Ставится вместе с агентами, которые правят и проверяют код.",
-   "effect": "В ветке POC появится навык development-and-testing.",
-   "depends": [],
-   "feature": "gitlab"
-  },
-  {
-   "id": "07",
-   "slug": "skill-build-watch",
-   "kind": "skill",
-   "name": "build-watch",
-   "files": [
-    "methodology/files/skills/build-watch/skill.json",
-    "methodology/files/skills/build-watch/SKILL.md"
-   ],
-   "title": "POC 07: навык build-watch — заявка на побудку по окончании сборки",
-   "purpose": "Учит агента не ждать сборку внутри сеанса работы: оставить заявку, уснуть и продолжить после побудки. Сам по себе ничего не будит — побудку выполняет регламент «СТОРОЖ СБОРКИ» (последний элемент).",
-   "effect": "В ветке POC появится навык build-watch.",
-   "depends": [],
-   "feature": "gitlab"
-  },
-  {
-   "id": "08",
-   "slug": "skill-code-conventions",
+   "id": "code-conventions",
    "kind": "skill",
    "name": "code-conventions",
-   "files": [
-    "methodology/files/skills/code-conventions/skill.json",
-    "methodology/files/skills/code-conventions/SKILL.md"
-   ],
-   "title": "POC 08: навык code-conventions — соглашения по коду репозиториев проекта",
-   "purpose": "Говорит агенту, где в каждом репозитории лежат правила кода и какие соглашения главные. Составлен мастером по результатам анализа репозиториев на шаге 3.",
-   "effect": "В ветке POC появится навык code-conventions.",
-   "depends": [],
+   "slug": "code-conventions",
    "feature": "code_conventions",
-   "generated": true
+   "generated": true,
+   "depends": [
+    "base"
+   ],
+   "agents": [
+    "developer",
+    "reviewer"
+   ],
+   "files": [
+    "methodology/project/skills/code-conventions/skill.json",
+    "methodology/project/skills/code-conventions/SKILL.md"
+   ],
+   "title": "Особенности проекта: правила кода",
+   "purpose": "Где в каждом репозитории лежат правила кода и какие соглашения главные. Составлен мастером на шаге 3.",
+   "effect": "Появится навык code-conventions у developer и reviewer."
   },
   {
-   "id": "09",
-   "slug": "skill-product-ui",
+   "id": "product-ui",
    "kind": "skill",
    "name": "product-ui",
-   "files": [
-    "methodology/files/skills/product-ui/skill.json",
-    "methodology/files/skills/product-ui/SKILL.md"
-   ],
-   "title": "POC 09: навык product-ui — разделы и сценарии интерфейса продукта",
-   "purpose": "Даёт агентам карту интерфейса продукта и основные пользовательские сценарии. Составлен мастером по результатам обхода интерфейса на шаге 3.",
-   "effect": "В ветке POC появится навык product-ui.",
-   "depends": [],
+   "slug": "product-ui",
    "feature": "product_ui",
-   "generated": true
-  },
-  {
-   "id": "10",
-   "slug": "role-worker-rules",
-   "kind": "role",
-   "name": "worker/worker_rules",
-   "files": [
-    "methodology/files/roles/worker/role.json",
-    "methodology/files/roles/worker/worker_rules.md"
-   ],
-   "title": "POC 10: правила исполнителя (worker_rules)",
-   "purpose": "Общие правила для всех агентов в работе: границы задачи, только проверенные факты, доступ через прокси, бережное отношение к общему поду, уборка, запрет необратимого без задания. Базовый элемент: на эти правила опираются остальные тексты.",
-   "effect": "Правила роли «исполнитель» (worker) в ветке POC. После переключения инстанса действуют на все сеансы работы всех агентов.",
-   "depends": [],
-   "core": true,
-   "core_note": "Вместе с ним из методологии исчезают: доступы только через прокси, запрет необратимых действий без задания, границы задачи, уборка за собой, предел времени вызова."
-  },
-  {
-   "id": "11",
-   "slug": "agent-analyst",
-   "kind": "agent",
-   "name": "analyst",
-   "files": [
-    "methodology/files/agents/analyst/agent.json",
-    "methodology/files/agents/analyst/system-prompt.md"
-   ],
-   "title": "POC 11: агент analyst — разбор задачи",
-   "purpose": "Агент, который превращает просьбу человека в план с критериями приёмки и отвечает на вопросы без правки кода. Код не меняет. Если хостинг кода не подключён, это единственный агент маршрута.",
-   "effect": "В ветке POC появится агент analyst.",
+   "generated": true,
    "depends": [
-    "01",
-    "04",
-    "05"
-   ]
-  },
-  {
-   "id": "12",
-   "slug": "agent-developer",
-   "kind": "agent",
-   "name": "developer",
+    "base"
+   ],
+   "agents": [
+    "analyst",
+    "developer",
+    "reviewer",
+    "tester"
+   ],
    "files": [
-    "methodology/files/agents/developer/agent.json",
-    "methodology/files/agents/developer/system-prompt.md"
+    "methodology/project/skills/product-ui/skill.json",
+    "methodology/project/skills/product-ui/SKILL.md"
    ],
-   "title": "POC 12: агент developer — реализация, merge request и передача человеку",
-   "purpose": "Агент, который делает минимальную правку по плану, проверяет доступным способом, открывает merge request, а после чистого вердикта ревью назначает ревьюера-человека и отправляет итог заказчику.",
-   "effect": "В ветке POC появится агент developer.",
-   "depends": [
-    "01",
-    "04",
-    "05",
-    "06"
-   ],
-   "feature": "gitlab"
-  },
-  {
-   "id": "13",
-   "slug": "agent-reviewer",
-   "kind": "agent",
-   "name": "reviewer",
-   "files": [
-    "methodology/files/agents/reviewer/agent.json",
-    "methodology/files/agents/reviewer/system-prompt.md"
-   ],
-   "title": "POC 13: агент reviewer — независимое ревью",
-   "purpose": "Агент, который сверяет merge request с критериями приёмки и выносит вердикт комментарием. Код не меняет.",
-   "effect": "В ветке POC появится агент reviewer.",
-   "depends": [
-    "01",
-    "05",
-    "06"
-   ],
-   "feature": "gitlab"
-  },
-  {
-   "id": "14",
-   "slug": "role-planner-rules",
-   "kind": "role",
-   "name": "feature-lead/planner_rules",
-   "files": [
-    "methodology/files/roles/feature-lead/role.json",
-    "methodology/files/roles/feature-lead/planner_rules.md"
-   ],
-   "title": "POC 14: правила планировщика (planner_rules) — порядок работы",
-   "purpose": "Задаёт порядок шагов и кто их выполняет (включая шаг передачи человеку и ответ на просьбу вне проекта), правила кругов доработки, ожиданий и отказов среды. Базовый элемент. Собирается под подключённые системы: без хостинга кода маршрут кончается разбором.",
-   "effect": "Правила роли «планировщик» (feature-lead) в ветке POC. После переключения инстанса задают порядок всей работы.",
-   "depends": [
-    "11",
-    "12",
-    "13"
-   ],
-   "core": true,
-   "core_note": "Без него планировщик не знает маршрута: кто разбирает, кто правит, кто передаёт человеку, что делать с ожиданиями."
-  },
-  {
-   "id": "15",
-   "slug": "role-chooser-rules",
-   "kind": "role",
-   "name": "dispatcher/chooser_rules",
-   "files": [
-    "methodology/files/roles/dispatcher/role.json",
-    "methodology/files/roles/dispatcher/chooser_rules.md"
-   ],
-   "title": "POC 15: правила диспетчера входящих (chooser_rules)",
-   "purpose": "Говорит, к какой работе отнести новую просьбу: по ключу задачи, по ветке разговора, новая работа для новой просьбы.",
-   "effect": "Правила роли «диспетчер входящих» (dispatcher) в ветке POC. После переключения действуют на все новые входящие.",
-   "depends": []
-  },
-  {
-   "id": "16",
-   "slug": "role-facilitator-rules",
-   "kind": "role",
-   "name": "delivery-lead/facilitator_rules",
-   "files": [
-    "methodology/files/roles/delivery-lead/role.json",
-    "methodology/files/roles/delivery-lead/facilitator_rules.md"
-   ],
-   "title": "POC 16: правила завершения и напоминаний (facilitator_rules)",
-   "purpose": "Когда работа считается законченной, кому и как часто напоминать, когда сообщать владельцу о зависшем ожидании.",
-   "effect": "Правила роли «завершение и напоминания» (delivery-lead) в ветке POC.",
-   "depends": []
-  },
-  {
-   "id": "17",
-   "slug": "automation-build-watch",
-   "kind": "automation",
-   "name": "СТОРОЖ СБОРКИ",
-   "files": [],
-   "title": "POC 17: регламент «СТОРОЖ СБОРКИ» — побудка работы по окончании сборки",
-   "purpose": "Регламент раз в минуту без участия модели разбирает заявки build-watch: смотрит сборку в GitLab, будит работу входящим, снимает заявку. Без него работа, ждущая сборку, сама не проснётся.",
-   "effect": "Регламент создаётся на инстансе через API выключенным (после переключения инстанса на ветку POC), затем этот MR кладёт его определение в Git — дальше оно меняется только через MR. Включение — отдельным шагом после согласия оператора.",
-   "depends": [
-    "07",
-    "11"
-   ],
-   "feature": "gitlab",
-   "needs_live": true,
-   "template": "methodology/automation-templates/build-watch"
+   "title": "Особенности проекта: интерфейс продукта",
+   "purpose": "Карта разделов и сценариев интерфейса: где пробовать результат живьём. Составлен мастером на шаге 3.",
+   "effect": "Появится навык product-ui у всех агентов."
   }
- ],
- "absent_phrases": {
-  "jira": [
-   "комментарий в задаче",
-   "статус ревью",
-   "перевести задачу",
-   "переведена в статус",
-   "статус «в работе»"
-  ],
-  "gitlab": [
-   "заявк",
-   "побудк"
-  ]
- }
+ ]
 }

@@ -10,7 +10,7 @@
      создаётся от него;
   2) такого коммита нет — создаётся ветка без истории (git orphan) с одним файлом README.md.
 """
-import argparse, os, subprocess, sys, tempfile
+import argparse, os, re, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common as c
 
@@ -18,16 +18,21 @@ CATALOG = {'agents', 'skills', 'roles', 'automations', 'interlocutors'}
 README = '''# Методология агентов Gina — ветка POC
 
 В этой ветке лежат тексты, по которым работают агенты инстанса Gina: кто они (`agents/`), что умеют (`skills/`),
-в каком порядке идёт работа (`roles/`), и расписания (`automations/`). Инстанс читает ветку напрямую: влитое изменение
+в каком порядке идёт работа (`roles/`). Инстанс читает ветку напрямую: влитое изменение
 начинает действовать сразу.
 
 Как менять:
 - одно изменение — одна цель — один merge request в эту ветку;
 - перед влитием — предпросмотр на инстансе (ядро разбирает ветку, ничего не применяя);
 - напрямую в ветку не пушить и файлы руками в интерфейсе не править;
-- откат — Revert влитого merge request-а.
+- откат правки — Revert влитого merge request-а; снять навык или агента целиком — попросить мастера.
 
-Слова, которые встречаются в текстах («дело», «заход», «стол дела», «входящее»), объяснены в `skills/sdlc-workflow/SKILL.md`.
+Слова: «дело» — работа от просьбы до ответа; «заход» — один сеанс одного агента; «стол дела» — общая папка дела, где агенты
+оставляют друг другу файлы.
+
+Как устроено: базовый цикл — четыре агента (`analyst` пишет спецификацию, `developer` делает по ней, `reviewer` читает
+изменение, `tester` запускает и доводит до конца) и маршрут для планировщика (`roles/feature-lead/planner_rules.md`). Он не зависит от проекта. Всё, что относится к этому проекту, лежит в навыках:
+`skills/project` и рядом. Особенности проекта добавляй туда, а не в базовый цикл.
 Ветка начата с пустого каталога; первые изменения поставлены мастером установки по подтверждению человека.
 '''
 
@@ -78,11 +83,13 @@ def cmd_create(a):
     default, rs = roots(g)
     if a.name == default:
         sys.exit('имя совпадает с рабочей веткой репозитория — выбери другое')
+    prev = c.settings().get('poc_branch') or ''; journal = os.path.join(c.STATE, 'rollout.json')
+    kept = os.path.join(c.STATE, 'rollout-%s.json' % a.name.replace('/', '-'))      # журнал этой ветки, если мастер уже работал с ней
     st, b = g.p('GET', '/repository/branches/' + c.urllib.parse.quote(a.name, safe=''))
     if st == 200:
         st2, tree = g.p('GET', '/repository/tree?ref=%s&per_page=100' % c.urllib.parse.quote(a.name, safe=''))
         names = {i['path'] for i in tree} if st2 == 200 else set()
-        if names & CATALOG and not c.load_state('rollout.json'):
+        if names & CATALOG and not (os.path.exists(kept) or (a.name == prev and c.load_state('rollout.json'))):
             sys.exit('ветка %s уже существует и в ней есть каталог (%s), а мастер её не создавал — выбери другое имя' % (a.name, ', '.join(sorted(names & CATALOG))))
         how = 'уже существовала'
     else:
@@ -105,9 +112,25 @@ def cmd_create(a):
                 git('-c', 'user.name=gina-poc-wizard', '-c', 'user.email=gina-poc-wizard@localhost', 'commit', '-q', '-m', 'POC: начало ветки с пустого каталога')
                 git('push', '-q', remote, 'HEAD:refs/heads/' + a.name)
             how = 'создана без истории (отдельное начало)'
+        # Ветка пустая: журнал удалённой ветки с тем же именем к ней не относится.
+        for p in [kept] + ([journal] if a.name == prev else []):
+            if os.path.exists(p):
+                old = 'rollout-old-%s.json' % re.sub(r'\D', '', c.now()); os.replace(p, os.path.join(c.STATE, old))
+                how += '; журнал удалённой ветки с этим именем сохранён в state/%s, накат начинается заново' % old
         st, b = g.p('GET', '/repository/branches/' + c.urllib.parse.quote(a.name, safe=''))
         if st != 200 and not os.environ.get('GINA_POC_GIT_REMOTE'):
             sys.exit('ветка отправлена, но GitLab её не показывает (HTTP %s) — проверь права токена на запись' % st)
+    # У каждой ветки свой журнал наката — и у только что созданной, и у созданной прошлой, оборванной попыткой. Перенесённые элементы (K…) остаются в плане.
+    if a.name != prev:
+        if os.path.exists(journal):
+            old = 'rollout-%s.json' % (prev or 'прежняя').replace('/', '-')
+            os.replace(journal, os.path.join(c.STATE, old)); how += '; журнал наката прежней ветки сохранён в state/%s, накат начинается заново' % old
+        if os.path.exists(kept):
+            os.replace(kept, journal); how += '; журнал её прежнего наката возвращён'
+        for f in ('source_before', 'switch', 'switch_preview') if prev else ():     # прежний источник и запись о переключении — тоже свои у каждой ветки
+            cur, away, back = [os.path.join(c.STATE, f + x.replace('/', '-') + '.json') for x in ('', '-' + prev, '-' + a.name)]
+            if os.path.exists(cur): os.replace(cur, away)
+            if os.path.exists(back): os.replace(back, cur)
     w = c.wizard(); w['settings'].update({'poc_branch': a.name, 'default_branch': default}); c.save_state(c.WIZARD, w)
     c.confirm('создание ветки POC ' + a.name, a.confirmed_by)
     print('Ветка POC «%s» %s. Все merge request-ы мастера пойдут в неё. Рабочая ветка «%s» не тронута.' % (a.name, how, default))

@@ -10,6 +10,7 @@
   python3 scripts/wizard_state.py consent "<на что согласие>" "<дословный ответ оператора>"
                                     — согласие на действие, у которого нет своей команды с --confirmed-by: исследование шага 3,
                                       открытие интерфейса, вход под тестовой учётной записью, тестовое уведомление, расписание на машине
+  python3 scripts/wizard_state.py human                     — где агентам понадобится человек при нынешних ответах и что это снимает
   python3 scripts/wizard_state.py consents                  — весь журнал согласий и решений (показать оператору в итоге)
   python3 scripts/wizard_state.py kubectl                   — начало команды kubectl с kubeconfig и пространством инстанса
   python3 scripts/wizard_state.py complete                  — мастер пройден, дальше обычная работа
@@ -23,7 +24,9 @@
   люди и время: timezone (часовой пояс команды, например «UTC+7, Новосибирск»), owner_contact (куда писать владельцу проекта),
                 reviewers_by_repo («api: petrova; web: не назначен»), ui_access (как агенты получают вход в интерфейс продукта)
                 work_hours (рабочие дни и часы команды), out_of_scope (что к проекту не относится), docs_location (где документация),
-                knowledge_contact (кто в команде ответит на вопросы о проекте, на которые оператор не знает ответа)
+                knowledge_contact (кто в команде ответит на вопросы о проекте, на которые оператор не знает ответа),
+                merge_by (кто вливает проверенное изменение: agents | human), work_ends (подробности словами команды: кто выкладывает, чего ждать),
+                spec_place (где лежат спецификации, если не в `specs/`), stand_rule (как изменение попадает на стенд до влития, могут ли агенты сами)
   методология:  methodology_project, default_branch, poc_branch
   сторож:       watch_interval_minutes, daily_summary_utc_hour
 """
@@ -34,7 +37,7 @@ import common as c
 KEYS = ['project_name', 'product_summary', 'code_base', 'code_host', 'tracker', 'tracker_project', 'ui_urls', 'product_namespaces',
         'mm_channel', 'human_reviewer', 'project_owner', 'branch_rule', 'agent_transitions',
         'timezone', 'owner_contact', 'reviewers_by_repo', 'ui_access', 'instance_channel',
-        'out_of_scope', 'work_hours', 'docs_location', 'knowledge_contact',
+        'out_of_scope', 'work_hours', 'docs_location', 'knowledge_contact', 'work_ends', 'merge_by', 'spec_place', 'stand_rule',
         'methodology_project', 'default_branch', 'poc_branch', 'watch_interval_minutes', 'daily_summary_utc_hour']
 FEATURES = ['gitlab', 'jira', 'code_conventions', 'product_ui']
 
@@ -71,7 +74,7 @@ def update_block(w):
     print('  3. python3 scripts/access_check.py — состав доступов и их проверка могли измениться.')
     print('  4. python3 scripts/validate_methodology.py; если шаг 4 уже начат — python3 scripts/mr_rollout.py plan. Строки «в ветке уже есть, '
           'содержимое другое» значат, что базовый текст в новой версии изменился: каждый такой элемент — после согласия оператора '
-          '(open <номер> --replace-confirmed-by "…"), обычным циклом. Не заменяй молча.')
+          '(open <элемент> --replace-confirmed-by "…"), обычным циклом. Не заменяй молча.')
     if info.get('to') == u['to'] and info.get('edited_in_place'):
         print('  5. Файлы поставки, которые правились на месте и заменены новыми: %s. Прежние копии — в %s. Перенеси нужные правки '
               '(для watcher/watch.py — заново пройди подгонку шага 5 по сохранённой копии) и скажи оператору.' % (', '.join(info['edited_in_place']), info.get('backup')))
@@ -131,11 +134,50 @@ def newer_than(w, pts):
     watch = [('факты о проекте (state/project)', os.path.join(c.STATE, 'project')), ('накат методологии (state/rollout.json)', os.path.join(c.STATE, 'rollout.json')),
              ('подключения (state/adapters.json)', os.path.join(c.STATE, 'adapters.json'))]
     for n in ('project', 'code-conventions', 'product-ui'):
-        watch.append(('навык %s' % n, os.path.join(c.PACK, 'methodology', 'files', 'skills', n, 'SKILL.md')))
+        watch.append(('навык %s' % n, os.path.join(c.PACK, 'methodology', 'project', 'skills', n, 'SKILL.md')))
     for label, path in watch:
         paths = [os.path.join(d, f) for d, _, fs in os.walk(path) for f in fs] if os.path.isdir(path) else [path]
         if any(os.path.exists(p) and os.path.getmtime(p) > mark + 1 for p in paths): out.append(label)
     return out
+
+
+def human(w):
+    """Каждая строка — место, где дело остановится на человеке, и ответ, который эту остановку снимает."""
+    s = w['settings']; on = lambda f: bool(((s.get('features') or {}).get(f) or {}).get('on'))
+    stop, free = [], []
+    if not on('gitlab'):
+        stop.append('любое изменение продукта: править код агентам нечем — нужно подключение к хостингу кода')
+    elif s.get('merge_by') == 'agents':
+        if s.get('work_ends'):
+            stop.append('влитие и выкладка, если этого требуют условия команды: %s' % s['work_ends'])
+        free.append('влитие%s: агенты вливают сами; то, что видно только после влития, проверят сразу после него; человеку передадут, если проверить нечем и тогда или влить не даёт хостинг' % (', кроме условий команды выше' if s.get('work_ends') else ''))
+        m = (c.load_state(os.path.join('project', 'facts.json')) or {}).get('merge') or {}
+        seen = 'прокси' in str(m.get('source', '')).split(',')[0]      # читано под учётной записью агентов
+        no = [x['path'] for x in m.get('data') or [] if seen and x['can_merge'] is False]
+        unk = [x['path'] for x in m.get('data') or [] if seen and x['can_merge'] is None and x['why'] != 'репозиторий пуст']
+        if not seen:
+            stop.append('возможно, влитие: право учётной записи агентов не проверено. Проверка: project_probe.py merge')
+        if no:
+            stop.append('влитие в %s: учётной записи агентов не дадут. Снимает: роль Maintainer или разрешение вливать для Developer' % ', '.join(no))
+        if unk:
+            stop.append('возможно, влитие в %s: права учётной записи агентов отсюда не видны, покажет первое дело' % ', '.join(unk))
+    else:
+        who = s.get('human_reviewer') or s.get('reviewers_by_repo')
+        stop.append('каждое изменение: влить его — %s. Снимает: set merge_by agents' % (who or 'человек, но кто — НЕ НАЗВАНО, и агент скажет об этом заказчику в каждом деле'))
+    if s.get('ui_urls'):
+        (free if s.get('ui_access') else stop).append('проверка в интерфейсе: %s' % ('вход есть' if s.get('ui_access') else 'входа у агентов нет, экраны за входом проверяет человек. Снимает: тестовая учётная запись, set ui_access'))
+        if not s.get('stand_rule'):
+            stop.append('проверка на стенде до влития: не сказано, как изменение туда попадает; агенты пробуют только у себя. Снимает: set stand_rule')
+    if on('jira') and not s.get('agent_transitions'):
+        stop.append('статус задачи в трекере меняет человек. Снимает: set agent_transitions')
+    print('Где агентам понадобится человек:')
+    for x in stop: print('  - ' + x)
+    print('  - вопрос, без которого непонятно, что делать; необратимое действие; доступ, которого у агентов нет')
+    if free:
+        print('Где не понадобится:')
+        for x in free: print('  - ' + x)
+    if s.get('ui_urls') and s.get('stand_rule'):
+        print('Проверка на стенде до влития — со слов команды; понадобится ли там человек, реши по тексту:\n  - ' + s['stand_rule'])
 
 
 def consents(w):
@@ -169,6 +211,8 @@ def main():
               % (w['pending_update']['from'], w['pending_update']['to']))
     if a[0] == 'consents':
         return consents(w)
+    if a[0] == 'human':
+        return human(w)
     if a[0] == 'kubectl':
         print(c.kubectl_prefix()); return
     if a[0] == 'step' and len(a) >= 3 and a[1] in c.STEPS and a[2] in ('start', 'done', 'partial'):

@@ -1,0 +1,22 @@
+{
+  "role": "delivery-lead",
+  "keys": [
+    {
+      "key": "facilitator_prompt",
+      "present": false
+    },
+    {
+      "key": "facilitator_rules",
+      "present": false
+    },
+    {
+      "key": "supervisor_rules",
+      "present": false
+    },
+    {
+      "key": "waiting_reminder_prompt",
+      "present": false
+    }
+  ],
+  "settings": {}
+}

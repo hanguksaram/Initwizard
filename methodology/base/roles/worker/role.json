@@ -1,0 +1,15 @@
+{
+  "role": "worker",
+  "keys": [
+    {
+      "key": "worker_rules",
+      "present": true,
+      "file": "worker_rules.md"
+    },
+    {
+      "key": "worker_base_prompt",
+      "present": false
+    }
+  ],
+  "settings": {}
+}
