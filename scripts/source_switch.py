@@ -114,7 +114,7 @@ def planned():
     out = {'skills': [], 'agents': []}
     for i in r.ALL_ITEMS:
         if i['id'] == 'base':
-            out['agents'] += sorted({r.repo_path(f).split('/')[1] for f in i['files'] if r.repo_path(f).startswith('agents/')}); out['skills'].append('project')
+            for kind, names in r.base_names().items(): out[kind] += names
         elif i['kind'] in ('skill', 'agent') and i['name'] != 'project' and r.applicable(i)[0] and r.state()['items'].get(i['id'], {}).get('state') != 'skipped':
             out[i['kind'] + 's'].append(i['name'])
     return out

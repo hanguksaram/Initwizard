@@ -5,6 +5,7 @@
   python3 scripts/project_probe.py repos         — кодовая база: репозитории, стеки, ветки, README
   python3 scripts/project_probe.py ci            — сборки: конфигурации CI, последние сборки и причины отказов
   python3 scripts/project_probe.py conventions   — правила кода: документы стандартов и настройки линтеров (содержимое сохраняется)
+  python3 scripts/project_probe.py autotests     — репозитории автотестов (настройка autotest_repos): стек, устройство, образцы, последние прогоны, права агентов
   python3 scripts/project_probe.py tracker       — трекер задач: типы, статусы, переходы (сейчас — Jira)
   python3 scripts/project_probe.py env           — среда исполнения: пределы и инструменты пода исполнителя
   python3 scripts/project_probe.py stands        — стенды продукта: ответ адресов, поды в пространствах стендов
@@ -14,7 +15,7 @@
 
 Сколько примерно запросов делает команда (назови оператору перед согласием): repos — около 6 на репозиторий; ci — 2–3 на репозиторий;
 conventions — список файлов репозитория и до 30 файлов правил на репозиторий; routes — список файлов и до 6 файлов на репозиторий;
-tracker — 5; env — один вызов на под исполнителя; stands — по одному на адрес; ui — до 20 страниц на адрес.
+autotests — список файлов и до 40 файлов на репозиторий; tracker — 5; env — один вызов на под исполнителя; stands — по одному на адрес; ui — до 20 страниц на адрес.
 
 Откуда читается код: через прокси Gina из пода ядра (тем же путём, что агенты; нужно право exec) либо, если так не
 получилось, напрямую токеном из gitlab.env. Источник записывается в факты.
@@ -32,6 +33,13 @@ CONV_RX = re.compile(r'(lint|eslint|prettier|stylelint|steiger|editorconfig|gola
                      r'rubocop|flake8|ruff|pylintrc|mypy|pyproject\.toml|setup\.cfg|tox\.ini|clippy|rustfmt|ktlint|detekt|swiftlint|commitlint|\.husky/|'
                      r'CONTRIBUTING|CODEOWNERS|CODE_STYLE|STYLEGUIDE|docs?/standards?/|docs?/conventions?/|ARCHITECTURE)', re.I)
 TEST_RX = re.compile(r'(_test\.go|Test\.java|Tests?\.kt|Cest\.php|Test\.php|\.(test|spec)\.[jt]sx?|(^|/)test_[^/]+\.py|_test\.py|_spec\.rb|Tests?\.cs)$')
+# Автотесты: чем описан и собран репозиторий; где в нём лежит общий код; какие файлы — сами тесты.
+AUTO_SETUP = re.compile(r'(^|/)(README[^/]*|CONTRIBUTING[^/]*|\.gitlab-ci\.yml|pyproject\.toml|requirements[^/]*\.txt|pytest\.ini|tox\.ini|setup\.cfg|conftest\.py|package\.json|'
+                        r'(playwright|cypress|wdio|jest|vitest|codecept|nightwatch|protractor)[^/]*\.(js|ts|json|mjs|cjs|ya?ml)|pom\.xml|build\.gradle(\.kts)?|testng[^/]*\.xml|go\.mod|'
+                        r'composer\.json|Gemfile|behat[^/]*\.ya?ml|robot[^/]*\.(ya?ml|toml)|Makefile|Dockerfile|e2e\.toml)$|(^|/)docs?/[^/]*\.md$', re.I)
+AUTO_COMMON = re.compile(r'(^|/)(pages?|page_?objects?|components?|fixtures?|support|helpers?|steps?|utils?|common|clients?|api|factories|commands)/', re.I)
+AUTO_TEST = re.compile(TEST_RX.pattern + r'|\.(feature|robot|cy\.[jt]s)$|(^|/)(tests?|e2e|specs?)/.*\.(py|js|ts|java|kt|php|rb|cs)$')
+AUTO_NAMED = re.compile(TEST_RX.pattern + r'|\.(feature|cy\.[jt]sx?)$')      # по имени файла видно, что это тест, где бы он ни лежал
 SKIP_DIRS = re.compile(r'(^|/)(node_modules|vendor|\.yarn|dist|build|target|\.git)/')
 TOOLS = ['git', 'node', 'npm', 'yarn', 'pnpm', 'python3', 'pip', 'go', 'java', 'mvn', 'gradle', 'php', 'composer', 'ruby', 'dotnet', 'cargo', 'make',
          'docker', 'kubectl', 'psql', 'jq', 'curl']
@@ -48,18 +56,19 @@ def save(section, data, source):
 
 
 class Code:
-    """Чтение GitLab: сначала через прокси Gina (как агенты), иначе напрямую токеном из gitlab.env."""
-    def __init__(self):
-        self.mode, self.note = None, ''
+    """Чтение GitLab: сначала через прокси Gina (как агенты), иначе напрямую токеном из gitlab.env.
+    alias — короткий адрес другого подключения к GitLab (автотесты лежат не там, где код): напрямую туда мастеру не попасть."""
+    def __init__(self, alias=''):
+        self.mode, self.note, self.root = None, '', '/%s/api/v4' % (alias.strip('/') or 'gitlab')
         try:
-            r = c.proxy_fetch(['/gitlab/api/v4/user'])['/gitlab/api/v4/user']
+            r = c.proxy_fetch([self.root + '/user'])[self.root + '/user']
             if r[0] == 200:
                 self.mode, self.note = 'proxy', 'через прокси Gina, пользователь %s' % (r[1] or {}).get('username')
             else:
-                self.note = 'прокси Gina к GitLab ответил HTTP %s' % r[0]
+                self.note = 'прокси Gina к GitLab%s ответил HTTP %s' % (' по адресу /%s' % alias.strip('/') if alias else '', r[0])
         except Exception as e:
             self.note = str(e)[:120]
-        if not self.mode:
+        if not self.mode and not alias:
             try:
                 self.g = c.GitLab(need_project=False)
                 st, u = self.g.call('GET', '/user')
@@ -73,8 +82,8 @@ class Code:
     def many(self, paths):
         """{путь: (статус, данные, заголовки)}; пути — от /api/v4."""
         if self.mode == 'proxy':
-            r = c.proxy_fetch(['/gitlab/api/v4' + p for p in paths], timeout=240)
-            return {p: r['/gitlab/api/v4' + p] for p in paths}
+            r = c.proxy_fetch([self.root + p for p in paths], timeout=240)
+            return {p: r[self.root + p] for p in paths}
         out = {}
         for p in paths:
             st, d = c.http('GET', self.g.base + p, self.g.h, as_text='/raw' in p)
@@ -100,6 +109,17 @@ def list_repos(code, cb):
     if st == 200 and isinstance(d, dict):
         return 'репозиторий', [d]
     sys.exit('по адресу «%s» не найдено ни группы, ни репозитория (HTTP %s) — уточни путь у оператора' % (cb, st))
+
+
+def tree_of(code, pid, ref, folder=''):
+    files, page = [], '1'
+    while page and len(files) < 5000:
+        st, t, h = code.one('/projects/%s/repository/tree?recursive=true&per_page=100&page=%s&ref=%s%s' % (pid, page, q(ref), '&path=' + q(folder) if folder else ''))
+        if st != 200 or not isinstance(t, list) or not t:
+            break
+        files += [x['path'] for x in t if x['type'] == 'blob' and not SKIP_DIRS.search(x['path'])]
+        page = (h or {}).get('next') or (str(int(page) + 1) if len(t) == 100 and code.mode == 'direct' else '')
+    return files
 
 
 def cmd_repos(_):
@@ -205,13 +225,7 @@ def cmd_merge(_):
 def cmd_conventions(_):
     code = Code(); res = []; base = os.path.join(OUT, 'conventions')
     for r in repos_or_exit():
-        pid, br = r['id'], r['default_branch']; files = []; page = '1'
-        while page and len(files) < 3000:
-            st, t, h = code.one('/projects/%s/repository/tree?recursive=true&per_page=100&page=%s&ref=%s' % (pid, page, q(br)))
-            if st != 200 or not isinstance(t, list) or not t:
-                break
-            files += [x['path'] for x in t if x['type'] == 'blob' and not SKIP_DIRS.search(x['path'])]
-            page = (h or {}).get('next') or (str(int(page) + 1) if len(t) == 100 and code.mode == 'direct' else '')
+        pid, br = r['id'], r['default_branch']; files = tree_of(code, pid, br)
         found = sorted([f for f in files if CONV_RX.search(f) and f.count('/') <= 3], key=lambda f: (0 if re.search(r'(?i)standards?/|conventions?/|CONTRIBUTING|CODE_STYLE|STYLEGUIDE|ARCHITECTURE', f) else 1, f))
         conv = found[:30]
         got = code.many(['/projects/%s/repository/files/%s/raw?ref=%s' % (pid, q(f), q(br)) for f in conv]) if conv else {}
@@ -238,6 +252,65 @@ def cmd_conventions(_):
     own = [i['path'].rsplit('/', 1)[-1] for i in res if i.get('codeowners')]
     print('Владельцы файлов (CODEOWNERS): %s.' % (('есть в ' + ', '.join(own) + ' — по ним выбирается ревьюер-человек; спроси команду, кто ревьюер там, где владельцев нет') if own else 'не найдены'))
     print('Содержимое прочитанных файлов правил (первые 8 КБ каждого): state/project/conventions/<путь репозитория, где «/» заменён на «__»>/ — читай их перед составлением навыка.')
+
+
+def cmd_autotests(_):
+    """Репозитории автотестов: по этому составляется навык autotest-repo и раздел «Автотесты» паспорта проекта."""
+    want = [x.strip() for x in (c.settings().get('autotest_repos') or '').split(',') if x.strip()]
+    if not want or want == ['none']:
+        sys.exit('автотесты не названы: python3 scripts/wizard_state.py set autotest_repos "<группа/репозиторий>" (в каталоге репозитория — «группа/репозиторий#каталог»)')
+    code = Code(c.settings().get('autotest_gitlab') or ''); res = []
+    for w in want:
+        path, _, folder = w.partition('#'); folder = folder.strip('/')
+        st, p, _h = code.one('/projects/%s' % q(path.strip('/')))
+        if st != 200 or not isinstance(p, dict):
+            res.append({'path': w, 'error': 'HTTP %s' % st}); continue
+        pid, br = p['id'], p.get('default_branch') or ''
+        files = tree_of(code, pid, br, folder) if br else []
+        common = [f for f in files if AUTO_COMMON.search(f) and not AUTO_NAMED.search(f)]
+        tests = [f for f in files if AUTO_TEST.search(f) and f not in common and not f.endswith(('__init__.py', 'conftest.py'))]
+        setup = sorted((f for f in files if AUTO_SETUP.search(f)), key=lambda f: (f.count('/'), f))[:20]
+        if folder: setup += [f for f in ('README.md', '.gitlab-ci.yml') if f not in setup]
+        areas = {}
+        for f in tests: areas.setdefault(os.path.dirname(f), []).append(f)
+        sample = [v[len(v) // 2] for _, v in sorted(areas.items(), key=lambda kv: -len(kv[1]))[:5]]      # по одному тесту из самых больших каталогов
+        read = list(dict.fromkeys(setup + sample + common[:: max(1, len(common) // 8)][:8]))
+        raw = lambda f: '/projects/%s/repository/files/%s/raw?ref=%s' % (pid, q(f), q(br))
+        lang, pl, br_info, com = '/projects/%s/languages' % pid, '/projects/%s/pipelines?ref=%s&per_page=5' % (pid, q(br)), '/projects/%s/repository/branches/%s' % (pid, q(br)), '/projects/%s/repository/commits?per_page=10&ref_name=%s' % (pid, q(br))
+        got = code.many([raw(f) for f in read] + [lang, pl, br_info, com]) if br else {}
+        d = os.path.join(OUT, 'autotests', path.replace('/', '__')); saved = []
+        for f in read:
+            st, body, _h = got.get(raw(f), (0, None, {}))
+            if st == 200 and isinstance(body, (str, dict, list)):
+                os.makedirs(d, exist_ok=True); saved.append(f)
+                open(os.path.join(d, f.replace('/', '__')), 'w', encoding='utf-8').write((body if isinstance(body, str) else json.dumps(body, ensure_ascii=False, indent=1))[:12000])
+        ok = lambda k: got[k][1] if got.get(k, (0,))[0] == 200 else None
+        runs = [{'id': x['id'], 'status': x['status'], 'created': x['created_at'][:16]} for x in ok(pl) or []]
+        for x in runs[:3]:
+            st, t, _h = code.one('/projects/%s/pipelines/%s/test_report_summary' % (pid, x['id']))
+            if st == 200 and isinstance(t, dict): x['tests'] = {k: (t.get('total') or {}).get(k) for k in ('count', 'success', 'failed', 'error', 'skipped')}
+        perm = p.get('permissions') or {}
+        level = max((perm.get('project_access') or {}).get('access_level') or 0, (perm.get('group_access') or {}).get('access_level') or 0)
+        prot = ok(br_info) or {}
+        rights = {'level': level, 'push': level >= 30, 'merge': level >= 40 or (level >= 30 and (not prot.get('protected') or bool(prot.get('developers_can_merge')))), 'variables': level >= 40}
+        res.append({'path': w, 'id': pid, 'default_branch': br, 'languages': ok(lang) or {}, 'files': len(files), 'tests': len(tests), 'tests_by_dir': {k or '.': len(v) for k, v in sorted(areas.items())},
+                    'common_code': common[:120], 'saved': saved, 'commit_titles': [x['title'][:100] for x in ok(com) or []], 'pipelines': runs, 'rights': rights})
+    save('autotests', res, code.note)
+    print('Автотесты. Источник: %s' % code.note)
+    for i in res:
+        if i.get('error'):
+            print('  %s — НЕ ЧИТАЕТСЯ (%s): учётной записи агентов нужна роль Developer в этом репозитории, для влития — Maintainer' % (i['path'], i['error'])); continue
+        r = i['rights']
+        print('  %s: ветка %s, файлов с тестами %d, общего кода %d, языки %s' % (i['path'], i['default_branch'] or 'нет — репозиторий пуст', i['tests'], len(i['common_code']), ', '.join(i['languages']) or 'не видны'))
+        print('    где тесты: %s' % (', '.join('%s (%d)' % kv for kv in list(i['tests_by_dir'].items())[:12]) or 'не найдены'))
+        for x in i['pipelines'][:3]:
+            print('    прогон %s от %s: %s%s' % (x['id'], x['created'], x['status'], (', тестов %(count)s: прошло %(success)s, упало %(failed)s, пропущено %(skipped)s' % x['tests']) if (x.get('tests') or {}).get('count') else ', отчёта о тестах в нём нет'))
+        if not i['pipelines']: print('    прогонов на основной ветке не было')
+        if code.mode == 'proxy':
+            print('    учётной записи агентов дадут: отправить ветку — %s, влить — %s' % tuple('да' if r[k] else 'НЕТ' for k in ('push', 'merge')))
+        else:
+            print('    ВНИМАНИЕ: прочитано токеном мастера; права учётной записи агентов этим не проверены')
+    print('Настройки, описания и образцы тестов (первые 12 КБ каждого): state/project/autotests/<путь, где «/» заменён на «__»>/ — читай их перед составлением навыка autotest-repo.')
 
 
 def cmd_detect(_):
@@ -460,13 +533,7 @@ def cmd_routes(_):
     """Файлы, по которым можно вывести карту разделов интерфейса, когда пройти его вживую нельзя."""
     code = Code(); base = os.path.join(OUT, 'routes'); res = []
     for r in repos_or_exit():
-        pid, br = r['id'], r['default_branch']; files = []; page = '1'
-        while page and len(files) < 3000:
-            st, t, h = code.one('/projects/%s/repository/tree?recursive=true&per_page=100&page=%s&ref=%s' % (pid, page, q(br)))
-            if st != 200 or not isinstance(t, list) or not t:
-                break
-            files += [x['path'] for x in t if x['type'] == 'blob' and not SKIP_DIRS.search(x['path'])]
-            page = (h or {}).get('next') or (str(int(page) + 1) if len(t) == 100 and code.mode == 'direct' else '')
+        pid, br = r['id'], r['default_branch']; files = tree_of(code, pid, br)
         found = sorted([f for f in files if ROUTE_RX.search(f)], key=lambda f: (f.count('/'), f))
         saved = []
         if found:
@@ -500,9 +567,9 @@ def cmd_show(_):
 if __name__ == '__main__':
     import argparse
     ap = argparse.ArgumentParser(); sub = ap.add_subparsers(dest='cmd', required=True)
-    for n in ('detect', 'repos', 'ci', 'merge', 'conventions', 'tracker', 'env', 'stands', 'routes', 'show'):
+    for n in ('detect', 'repos', 'ci', 'merge', 'conventions', 'autotests', 'tracker', 'env', 'stands', 'routes', 'show'):
         sub.add_parser(n)
     pu = sub.add_parser('ui'); pu.add_argument('--where', default='auto', choices=['auto', 'local', 'pod']); pu.add_argument('--no-login', action='store_true', help='не входить, даже если в ui.env есть учётная запись')
     a = ap.parse_args()
-    {'detect': cmd_detect, 'repos': cmd_repos, 'ci': cmd_ci, 'merge': cmd_merge, 'conventions': cmd_conventions, 'tracker': cmd_tracker, 'env': cmd_env, 'stands': cmd_stands,
+    {'detect': cmd_detect, 'repos': cmd_repos, 'ci': cmd_ci, 'merge': cmd_merge, 'conventions': cmd_conventions, 'autotests': cmd_autotests, 'tracker': cmd_tracker, 'env': cmd_env, 'stands': cmd_stands,
      'ui': cmd_ui, 'routes': cmd_routes, 'show': cmd_show}[a.cmd](a)

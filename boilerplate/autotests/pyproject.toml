@@ -1,0 +1,66 @@
+[project]
+name = "e2e"
+version = "0.1.0"
+description = "Автотесты приложения: Playwright, pytest, Allure"
+requires-python = ">=3.11,<4"
+dependencies = [
+  "allure-pytest==2.16.2",
+  "filelock>=3.16",
+  "playwright==1.65.2",
+  "pytest==9.2.0",
+  "pytest-base-url==2.1.0",
+  "pytest-playwright==0.10.0",
+  "pytest-xdist==3.8.0",
+]
+
+[dependency-groups]
+dev = ["ruff==0.17.6"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = [
+  "-ra",
+  "--strict-markers",
+  "--dist=loadgroup",
+  "--color=yes",
+  "--browser=chromium",
+  "--output=test-results",
+  "--video=retain-on-failure",
+  "--tracing=retain-on-failure",
+  "--screenshot=only-on-failure",
+  "--full-page-screenshot",
+  "--alluredir=allure-results",
+  "--clean-alluredir",
+  "--junitxml=test-results/junit.xml",
+]
+junit_family = "xunit2"
+# Имена случаев parametrize — по-русски, а не \u0437\u0430: по ним разбирают прогон.
+disable_test_id_escaping_and_forfeit_all_rights_to_community_support = true
+log_cli = true
+log_cli_level = "INFO"
+markers = [
+  "req(*ids): номера требований спецификации, которые проверяет тест: «<имя файла спецификации>-<номер>»; обязательна у каждого теста, кроме smoke",
+  "smoke: быстрый набор: приложение открывается, вход работает, главные сценарии живы",
+  "known_issue(что): известная ошибка продукта; тест проверяет верное поведение и ожидаемо падает",
+  "allow_5xx: ответ 5xx своего приложения в этом тесте ожидаем; рядом — комментарий почему",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "PT", "RUF", "N", "C4", "PL"]
+ignore = [
+  "RUF001",   # кириллица в строках, документации и комментариях — норма
+  "RUF002",
+  "RUF003",
+  "PLR0913",  # фикстуры — параметры теста
+  "PLR0917",
+  "PLR2004",  # числа в проверках
+]

@@ -25,7 +25,7 @@ SECRET_FILES = {
     'notify.env': ('optional', ['NOTIFY_KIND', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID', 'MATTERMOST_WEBHOOK_URL'],
                    'куда сторож шлёт тревоги: telegram | mattermost | none'),
     'jira.env': ('optional', ['JIRA_URL', 'JIRA_TOKEN'], 'чтение задач Jira напрямую из сессии агента (агентам Gina не нужно: они ходят через прокси)'),
-    'ui.env': ('optional', ['UI_USER', 'UI_PASSWORD'], 'тестовая учётная запись для обхода интерфейса продукта на шаге 3'),
+    'ui.env': ('optional', ['UI_USER', 'UI_PASSWORD'], 'тестовые учётные записи продукта: обход интерфейса на шаге 3 и вход автотестов (другие роли — E2E_<РОЛЬ>_LOGIN и E2E_<РОЛЬ>_PASSWORD)'),
 }
 
 
@@ -223,7 +223,7 @@ def rollout():
 
 
 def feature(name):
-    """Включён ли признак (gitlab, jira, code_conventions, product_ui). Не задан — выключен."""
+    """Включён ли признак (gitlab, jira, code_conventions, product_ui, autotest_repo). Не задан — выключен."""
     return bool(((settings().get('features') or {}).get(name) or {}).get('on'))
 
 

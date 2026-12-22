@@ -5,7 +5,7 @@
   python3 scripts/wizard_state.py step <1-8> start|done|partial ["пояснение"]
   python3 scripts/wizard_state.py position "<что делаю прямо сейчас и чего жду от оператора>"
   python3 scripts/wizard_state.py set <ключ> <значение>     — несекретная настройка
-  python3 scripts/wizard_state.py feature <признак> on|off "<основание>"   — gitlab | jira | code_conventions | product_ui
+  python3 scripts/wizard_state.py feature <признак> on|off "<основание>"   — gitlab | jira | code_conventions | product_ui | autotest_repo
   python3 scripts/wizard_state.py decision <шаг> "<решение оператора своими словами>"
   python3 scripts/wizard_state.py consent "<на что согласие>" "<дословный ответ оператора>"
                                     — согласие на действие, у которого нет своей команды с --confirmed-by: исследование шага 3,
@@ -26,6 +26,8 @@
                 work_hours (рабочие дни и часы команды), out_of_scope (что к проекту не относится), docs_location (где документация),
                 knowledge_contact (кто в команде ответит на вопросы о проекте, на которые оператор не знает ответа),
                 merge_by (кто вливает проверенное изменение: agents | human), work_ends (подробности словами команды: кто выкладывает, чего ждать),
+                autotest_repos (где лежат автотесты: «группа/репозиторий», несколько — через запятую, в каталоге репозитория — «группа/репозиторий#каталог»; none — их нет),
+                autotest_gitlab (короткий адрес второго подключения к GitLab, если автотесты лежат не в том GitLab, что код),
                 spec_place (где лежат спецификации, если не в `specs/`), stand_rule (как изменение попадает на стенд до влития, могут ли агенты сами)
   методология:  methodology_project, default_branch, poc_branch
   сторож:       watch_interval_minutes, daily_summary_utc_hour
@@ -37,9 +39,9 @@ import common as c
 KEYS = ['project_name', 'product_summary', 'code_base', 'code_host', 'tracker', 'tracker_project', 'ui_urls', 'product_namespaces',
         'mm_channel', 'human_reviewer', 'project_owner', 'branch_rule', 'agent_transitions',
         'timezone', 'owner_contact', 'reviewers_by_repo', 'ui_access', 'instance_channel',
-        'out_of_scope', 'work_hours', 'docs_location', 'knowledge_contact', 'work_ends', 'merge_by', 'spec_place', 'stand_rule',
+        'out_of_scope', 'work_hours', 'docs_location', 'knowledge_contact', 'work_ends', 'merge_by', 'spec_place', 'stand_rule', 'autotest_repos', 'autotest_gitlab',
         'methodology_project', 'default_branch', 'poc_branch', 'watch_interval_minutes', 'daily_summary_utc_hour']
-FEATURES = ['gitlab', 'jira', 'code_conventions', 'product_ui']
+FEATURES = ['gitlab', 'jira', 'code_conventions', 'product_ui', 'autotest_repo']
 
 
 def track_version(w):
@@ -73,8 +75,8 @@ def update_block(w):
     print('  2. Прочитай в CHANGES.md записи новее прежней версии: там сказано, что изменилось и что из-за этого сделать.')
     print('  3. python3 scripts/access_check.py — состав доступов и их проверка могли измениться.')
     print('  4. python3 scripts/validate_methodology.py; если шаг 4 уже начат — python3 scripts/mr_rollout.py plan. Строки «в ветке уже есть, '
-          'содержимое другое» значат, что базовый текст в новой версии изменился: каждый такой элемент — после согласия оператора '
-          '(open <элемент> --replace-confirmed-by "…"), обычным циклом. Не заменяй молча.')
+          'содержимое другое» значат, что в новой версии изменились или добавились его тексты: каждый такой элемент, начиная с base, — после согласия '
+          'оператора (open <элемент> --replace-confirmed-by "…"), обычным циклом. Не заменяй молча.')
     if info.get('to') == u['to'] and info.get('edited_in_place'):
         print('  5. Файлы поставки, которые правились на месте и заменены новыми: %s. Прежние копии — в %s. Перенеси нужные правки '
               '(для watcher/watch.py — заново пройди подгонку шага 5 по сохранённой копии) и скажи оператору.' % (', '.join(info['edited_in_place']), info.get('backup')))
@@ -133,7 +135,7 @@ def newer_than(w, pts):
     if any(later(x.get('ts')) for x in w.get('confirmations') or []): out.append('согласия')
     watch = [('факты о проекте (state/project)', os.path.join(c.STATE, 'project')), ('накат методологии (state/rollout.json)', os.path.join(c.STATE, 'rollout.json')),
              ('подключения (state/adapters.json)', os.path.join(c.STATE, 'adapters.json'))]
-    for n in ('project', 'code-conventions', 'product-ui'):
+    for n in ('project', 'code-conventions', 'product-ui', 'autotest-repo'):
         watch.append(('навык %s' % n, os.path.join(c.PACK, 'methodology', 'project', 'skills', n, 'SKILL.md')))
     for label, path in watch:
         paths = [os.path.join(d, f) for d, _, fs in os.walk(path) for f in fs] if os.path.isdir(path) else [path]
@@ -168,6 +170,13 @@ def human(w):
         (free if s.get('ui_access') else stop).append('проверка в интерфейсе: %s' % ('вход есть' if s.get('ui_access') else 'входа у агентов нет, экраны за входом проверяет человек. Снимает: тестовая учётная запись, set ui_access'))
         if not s.get('stand_rule'):
             stop.append('проверка на стенде до влития: не сказано, как изменение туда попадает; агенты пробуют только у себя. Снимает: set stand_rule')
+    if on('autotest_repo'):
+        if s.get('merge_by') == 'agents':
+            free.append('регресс: после каждого изменения автотесты запускают и разбирают сами агенты')
+        else:
+            stop.append('автотесты после влития: прогнать их на стенде и влить агенты смогут, когда человек напишет в ту же ветку разговора, что влил продукт. Снимает: set merge_by agents')
+    else:
+        stop.append('проверка, не сломалось ли прежнее: автотестов нет, агенты смотрят только то, что задело изменение. Снимает: репозиторий автотестов (wizard/3a-autotests.md)')
     if on('jira') and not s.get('agent_transitions'):
         stop.append('статус задачи в трекере меняет человек. Снимает: set agent_transitions')
     print('Где агентам понадобится человек:')

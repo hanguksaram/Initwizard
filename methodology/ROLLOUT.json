@@ -6,7 +6,8 @@
   "gitlab": "у инстанса есть подключение к GitLab",
   "jira": "у инстанса есть подключение к Jira",
   "code_conventions": "на шаге 3 составлен навык code-conventions",
-  "product_ui": "на шаге 3 составлен навык product-ui"
+  "product_ui": "на шаге 3 составлен навык product-ui",
+  "autotest_repo": "на шаге 3 составлен навык autotest-repo: у проекта есть автотесты"
  },
  "items": [
   {
@@ -28,16 +29,22 @@
     "methodology/base/agents/analyst/system-prompt.md",
     "methodology/base/agents/developer/agent.json",
     "methodology/base/agents/developer/system-prompt.md",
+    "methodology/base/agents/autotest-developer/agent.json",
+    "methodology/base/agents/autotest-developer/system-prompt.md",
     "methodology/base/agents/reviewer/agent.json",
     "methodology/base/agents/reviewer/system-prompt.md",
     "methodology/base/agents/tester/agent.json",
     "methodology/base/agents/tester/system-prompt.md",
     "methodology/base/skills/project/skill.json",
-    "methodology/base/skills/project/SKILL.md"
+    "methodology/base/skills/project/SKILL.md",
+    "methodology/base/skills/autotests/skill.json",
+    "methodology/base/skills/autotests/SKILL.md",
+    "methodology/base/skills/test-design/skill.json",
+    "methodology/base/skills/test-design/SKILL.md"
    ],
-   "title": "Базовый агентский цикл: спецификация — сделать — прочитать — проверить",
-   "purpose": "Четыре агента с одной обязанностью у каждого (analyst — что должно получиться, developer — сделать, reviewer — прочитать изменение, tester — запустить и довести до конца), маршрут для планировщика и общие правила. Любое изменение продукта начинается со спецификации. Не зависит от проекта и стека.",
-   "effect": "В ветке появятся четыре агента, правила планировщика, исполнителя и распределителя просьб и заготовка навыка project. Прежние базовые инструкции ролей, пришедшие с анклавом, после переключения сменятся встроенными инструкциями платформы; модели и пределы ролей не меняются."
+   "title": "Базовый агентский цикл: спецификация — сделать — закрепить автотестами — прочитать — проверить",
+   "purpose": "Пять агентов с одной обязанностью у каждого (analyst — что должно получиться, developer — сделать, autotest-developer — закрепить автотестами, reviewer — прочитать, tester — запустить, прогнать регресс и довести до конца), маршрут для планировщика и общие правила. Любое изменение продукта начинается со спецификации. Навыки написания автотестов есть только у autotest-developer. Не зависит от проекта и стека.",
+   "effect": "В ветке появятся пять агентов, правила планировщика, исполнителя и распределителя просьб, два навыка для autotest-developer и заготовка навыка project. Прежние базовые инструкции ролей, пришедшие с анклавом, после переключения сменятся встроенными инструкциями платформы; модели и пределы ролей не меняются."
   },
   {
    "id": "project",
@@ -69,6 +76,7 @@
    "agents": [
     "analyst",
     "developer",
+    "autotest-developer",
     "reviewer",
     "tester"
    ],
@@ -92,6 +100,7 @@
    "agents": [
     "analyst",
     "developer",
+    "autotest-developer",
     "reviewer",
     "tester"
    ],
@@ -138,6 +147,7 @@
    "agents": [
     "analyst",
     "developer",
+    "autotest-developer",
     "reviewer",
     "tester"
    ],
@@ -148,6 +158,27 @@
    "title": "Особенности проекта: интерфейс продукта",
    "purpose": "Карта разделов и сценариев интерфейса: где пробовать результат живьём. Составлен мастером на шаге 3.",
    "effect": "Появится навык product-ui у всех агентов."
+  },
+  {
+   "id": "autotest-repo",
+   "kind": "skill",
+   "name": "autotest-repo",
+   "slug": "autotest-repo",
+   "feature": "autotest_repo",
+   "generated": true,
+   "depends": [
+    "base"
+   ],
+   "agents": [
+    "autotest-developer"
+   ],
+   "files": [
+    "methodology/project/skills/autotest-repo/skill.json",
+    "methodology/project/skills/autotest-repo/SKILL.md"
+   ],
+   "title": "Особенности проекта: репозиторий автотестов",
+   "purpose": "Чем и как написаны автотесты проекта: где лежат, устройство, готовый общий код, соглашения, запуск. Составлен мастером на шаге 3.",
+   "effect": "Появится навык autotest-repo — только у autotest-developer."
   }
  ]
 }

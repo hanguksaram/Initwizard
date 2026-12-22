@@ -1,0 +1,72 @@
+# Автотесты приложения. Прогон начинается сам при push в ветку (быстрый набор smoke) или по запросу с переменными:
+# Build → Pipelines → New pipeline либо POST /projects/:id/pipeline.
+# Учётки стенда — переменные проекта E2E_<РОЛЬ>_LOGIN и E2E_<РОЛЬ>_PASSWORD (пароль — masked).
+
+workflow:
+  name: "автотесты: $E2E_STAND, $E2E_MARK $E2E_AREAS"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never          # один пайплайн на коммит: ветки, без второго для merge request
+    - when: always
+
+variables:
+  E2E_STAND:
+    value: main
+    description: "Стенд из e2e.toml"
+  E2E_AREAS:
+    value: ""
+    description: "Области через запятую (имена спецификаций): их тесты и быстрый набор. Задано — E2E_MARK не действует"
+  E2E_MARK:
+    value: smoke
+    description: "Выражение для pytest -m; all — все тесты"
+  E2E_ARGS:
+    value: ""
+    description: "Ещё аргументы pytest: путь к тесту, -k слово; без кавычек и без пробелов внутри значения"
+  E2E_WORKERS: "2"
+  E2E_VIDEO: retain-on-failure
+  # Обычный образ Python: остальное ставит ci/prepare.sh. Или образ, где браузер уже есть, — тоже сюда.
+  # Раннер не выходит в интернет — ещё PIP_INDEX_URL, UV_DEFAULT_INDEX и PLAYWRIGHT_DOWNLOAD_HOST: адреса своих зеркал.
+  E2E_IMAGE: {{IMAGE}}
+  UV_PROJECT_ENVIRONMENT: /opt/venv
+  UV_LINK_MODE: copy
+  PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+  GIT_DEPTH: "1"
+
+default:
+  image: $E2E_IMAGE
+  tags: [{{RUNNER_TAGS}}]
+  retry:
+    max: 2
+    when: [runner_system_failure, scheduler_failure]
+
+stages: [check, test]
+
+# Без стенда: стиль; каждый тест собирается и называет своё требование.
+lint:
+  stage: check
+  script:
+    - export PATH="$UV_PROJECT_ENVIRONMENT/bin:$PATH"
+    - ci/prepare.sh
+    - ruff check src tests
+    - ruff format --check src tests
+    - pytest --requirements
+
+e2e:
+  stage: test
+  needs: [lint]
+  resource_group: e2e-$E2E_STAND     # на одном стенде — один прогон: тесты создают данные
+  timeout: 1h
+  script:
+    - export PATH="$UV_PROJECT_ENVIRONMENT/bin:$PATH"
+    - PYTHONPATH=src python3 -m e2e.stand     # раннер не видит стенда — узнаём сразу, а не через 10 минут
+    - ci/prepare.sh browser
+    - if [ -n "$E2E_AREAS" ]; then SET="--areas=$E2E_AREAS"; elif [ "$E2E_MARK" = all ]; then SET=""; else SET="-m$E2E_MARK"; fi
+    - echo "Стенд $E2E_STAND, набор ${SET:-все тесты}, дополнительно ${E2E_ARGS:-ничего}"
+    - pytest --requirements ${SET:+"$SET"} $E2E_ARGS     # что пойдёт
+    - pytest -n "$E2E_WORKERS" --video="$E2E_VIDEO" ${SET:+"$SET"} $E2E_ARGS
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths: [test-results/, allure-results/]
+    reports:
+      junit: test-results/junit.xml

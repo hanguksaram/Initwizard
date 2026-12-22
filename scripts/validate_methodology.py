@@ -15,7 +15,9 @@ ROLE_KEYS = {'feature-lead': {'planner_base_prompt', 'planner_rules', 'planner_p
              'delivery-lead': {'facilitator_prompt', 'facilitator_rules', 'supervisor_rules', 'waiting_reminder_prompt'},
              'dispatcher': {'chooser_prompt', 'chooser_rules', 'router_rules'}}
 # Базовый цикл ставится на любой проект: слов, привязывающих его к хостингу, трекеру, мессенджеру, стеку или площадке, в нём быть не должно.
-BOUND = re.compile(r'gitlab|github|jira|yandex|mattermost|telegram|merge request|pull request|пайплайн|docker|kubernetes|\bпод(?:а|у|ом|ы|ов)\b|namespace|npm|pip\b|python|java|react|django|frontend|backend|фронтенд|бэкенд|\{\{|\[если', re.I)
+BOUND = re.compile(r'gitlab|github|jira|yandex|mattermost|telegram|merge request|pull request|пайплайн|docker|kubernetes|\bпод(?:а|у|ом|ы|ов)\b|namespace|npm|pip\b|python|java|react|django|frontend|backend|фронтенд|бэкенд|playwright|pytest|selenium|cypress|\{\{|\[если', re.I)
+# Навыки написания автотестов — отдельный пул: они есть у одного агента и ни у кого больше.
+POOL, POOL_OWNER = {'autotests', 'test-design', 'autotest-repo'}, 'autotest-developer'
 P, W, pending = [], [], []
 
 
@@ -85,6 +87,9 @@ for f in R.BASE_FILES.values():
     if f.endswith('agent.json'):
         for s in js(os.path.join(c.PACK, f)).get('skills') or []:
             if s not in skills: P.append('%s: навыка %s нет в базовом цикле' % (f, s))
+            if s in POOL and '/%s/' % POOL_OWNER not in f: P.append('%s: навык %s — только для %s' % (f, s, POOL_OWNER))
+for i in R.MANIFEST['items']:
+    if i['name'] in POOL and i.get('agents') != [POOL_OWNER]: P.append('ROLLOUT.json: навык %s — только для %s' % (i['name'], POOL_OWNER))
 
 # Навыки, составленные мастером: то, что агентам Gina читать нельзя или бессмысленно.
 for item in R.MANIFEST['items']:
@@ -100,6 +105,10 @@ for item in R.MANIFEST['items']:
     if name == 'project':
         if not c.feature('jira') and 'Разрешённые агентам переходы' in txt: W.append('project: трекер не подключён, а в тексте есть переходы статусов — замени раздел «Задачи» строкой из его пометки')
         if not c.feature('gitlab') and 'Имя рабочей ветки' in txt: W.append('project: хостинг кода не подключён, а в тексте есть правило веток — убери раздел «Как предложить изменение»')
+    if name == 'project':
+        section = (re.search(r'^## Автотесты\s*\n(.*?)(?=^## |\Z)', txt, re.M | re.S) or [None, ''])[1]
+        if not section.strip() or c.feature('autotest_repo') == ('Автотестов нет' in section):
+            W.append('project: раздел «Автотесты» %s — wizard/3a-autotests.md' % ('пуст или убран: агенты решат, что автотестов нет' if not section.strip() else 'не совпадает с признаком autotest_repo'))
     if '{{' in txt: W.append('%s: осталась неизвестная подстановка %s' % (name, re.search(r'\{\{[^}]*\}?\}?', txt).group(0)))
     if re.search(r'запроси[^.\n]{0,60}(учётн|парол|логин|токен)', low):
         W.append('%s: текст велит агенту запрашивать учётные данные — убери: ключи подставляет платформа' % name)

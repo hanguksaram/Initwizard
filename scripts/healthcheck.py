@@ -8,7 +8,7 @@
 Статусы: OK — работает; WARN — работает с оговоркой или не проверено; MISS — не ставилось / не задано по решению
 оператора; FAIL — должно работать, но не работает. Код возврата 1, если есть FAIL.
 """
-import json, os, subprocess, sys, time
+import json, os, subprocess, sys, time, urllib.parse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common as c
 import mr_rollout
@@ -139,7 +139,6 @@ for k in sorted(k for k, x in rollout.items() if k not in old and k not in {i['i
     add('методология', k, 'WARN', 'стоит в ветке POC, а записи о нём в methodology/project/rollout.json нет — верни запись; снять элемент: mr_rollout.py remove %s' % k)
 if old:
     add('методология', 'накат прежней версией пакета', 'WARN', 'элементов: %d. Он действует как действовал; дела, ждущие сборку, будит регламент «СТОРОЖ СБОРКИ» — он должен оставаться включённым. Новый состав ставится в новую ветку — CHANGES.md, запись 2026.12.22' % len(old))
-base_agents = sorted({f.split('/')[3] for f in manifest['items'][0]['files'] if '/agents/' in f})
 for i in [] if old else manifest['items']:
     x = rollout.get(i['id'], {}); st = x.get('state'); label = i['title'] if i['id'] != 'base' else 'базовый цикл'
     if i.get('feature') and not c.feature(i['feature']) and st is None:
@@ -160,7 +159,7 @@ for i in [] if old else manifest['items']:
     except (Exception, SystemExit) as e:
         add('методология', label, 'WARN', 'сверить с веткой POC не удалось: %s' % str(e)[:160]); continue
     if x.get('files_ok') is False:
-        add('методология', label, 'FAIL', 'влито, но файлы в ветке POC не совпадают с пакетом — mr_rollout.py verify %s; изменение откатили в GitLab — верни прежний текст и в пакете (HANDOFF.md, «Откатить изменение»)' % i['id']); continue
+        add('методология', label, 'FAIL', 'влито, но файлы в ветке POC не совпадают с пакетом. Пакет обновили — проведи элемент заново (mr_rollout.py plan, diff %s); изменение откатили в GitLab — верни прежний текст и в пакете (HANDOFF.md, «Откатить изменение»)' % i['id']); continue
     if is_live is None:
         add('методология', label, 'WARN', 'в ветке POC; действует ли на инстансе — не проверено: источник промптов не читается'); continue
     if not is_live:
@@ -168,12 +167,28 @@ for i in [] if old else manifest['items']:
     if x.get('synced') is False:
         add('методология', label, 'FAIL', 'инстанс не применил: %s' % x.get('sync_note', '')); continue
     want = {'agents': [], 'skills': []}
-    if i['kind'] == 'base': want = {'agents': base_agents, 'skills': ['project']}
+    if i['kind'] == 'base': want = mr_rollout.base_names()
     else: want[i['kind'] + 's'] = [i['name']]
     if (want['agents'] and agents is None) or (want['skills'] and skills is None):
         add('методология', label, 'WARN', 'в ветке POC; каталог инстанса не читается — наличие на инстансе не проверено'); continue
     lost = [n for n in want['agents'] if n not in (agents or [])] + [n for n in want['skills'] if n not in (skills or [])]
     add('методология', label, 'FAIL' if lost else 'OK', ('влито, но в каталоге инстанса нет: %s — см. source_switch.py show' % ', '.join(lost)) if lost else 'в каталоге инстанса')
+
+# 5а. автотесты: видят ли агенты репозиторий и чем кончился пробный прогон нового
+s = c.settings(); auto = c.load_state('autotests.json') or {}
+if c.feature('autotest_repo'):
+    for w in [x.strip().partition('#')[0].strip('/') for x in (s.get('autotest_repos') or '').split(',') if x.strip()]:
+        try:
+            st, _ = c.core_call([{'path': '/%s/api/v4/projects/%s' % ((s.get('autotest_gitlab') or 'gitlab').strip('/'), urllib.parse.quote(w, safe=''))}])[0]
+            add('автотесты', 'репозиторий ' + w, 'OK' if st == 200 else 'FAIL', 'учётная запись агентов его видит' if st == 200 else 'учётная запись агентов его не видит: HTTP %s' % st)
+        except Exception:
+            add('автотесты', 'репозиторий ' + w, 'WARN', 'нет права exec или под недоступен — не проверено')
+else:
+    add('автотесты', 'репозиторий автотестов', 'MISS', ((s.get('features') or {}).get('autotest_repo') or {}).get('reason') or 'не разбирались — wizard/3a-autotests.md')
+if auto.get('id'):
+    run = auto.get('run') or {}
+    add('автотесты', 'пробный прогон', 'OK' if run.get('status') == 'success' else 'WARN',
+        'прошёл %s' % str(run.get('ts'))[:16] if run.get('status') == 'success' else '%s — autotest_repo.py check' % (run.get('cause') or run.get('status') or 'не запускался'))
 
 # 6. сторож инстанса
 sp = os.path.join(c.PACK, 'watcher', 'state.json')

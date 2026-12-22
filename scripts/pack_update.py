@@ -23,7 +23,7 @@ MANIFEST = 'MANIFEST.sha256'
 KEEP = ('state/', 'watcher/runs/', 'watcher/config.json', 'watcher/state.json', 'watcher/outbox.json', 'watcher/cron.log',
         'watcher/watch.reference.py', '.git/') + tuple(
     # составленные навыки проекта; files/ — прежнее место (до версии 2026.12.22): оттуда мастер берёт уже собранные сведения
-    'methodology/%s/skills/%s/SKILL.md' % (d, n) for d in ('project', 'files') for n in ('project', 'code-conventions', 'product-ui'))
+    'methodology/%s/skills/%s/SKILL.md' % (d, n) for d in ('project', 'files') for n in ('project', 'code-conventions', 'product-ui', 'autotest-repo'))
 
 
 def sha(path):

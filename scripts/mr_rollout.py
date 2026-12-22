@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Шаг 4 мастера: накат методологии merge request-ами в ветку POC. Один элемент ROLLOUT.json = один MR.
 Первый элемент — base: базовый агентский цикл, одинаковый для любого проекта. Остальные добавляют к нему особенности этого проекта
-(project, gitlab, jira, code-conventions, product-ui): каждый приносит один навык и дописывает его агентам, базу не переписывает.
+(project, gitlab, jira, code-conventions, product-ui, autotest-repo): каждый приносит один навык и дописывает его агентам, базу не переписывает.
 
   python3 scripts/mr_rollout.py plan                  — таблица элементов и состояние
   python3 scripts/mr_rollout.py allow-open --confirmed-by "<ответ оператора>"
@@ -94,6 +94,7 @@ PLACEHOLDERS = (('project_name', 'PROJECT_NAME', 'проект'), ('code_base', 
                 ('reviewers_by_repo', 'REVIEWERS_BY_REPO', 'по репозиториям отдельно не названы'),
                 ('work_hours', 'WORK_HOURS', 'не названы'), ('docs_location', 'DOCS_LOCATION', 'команда не назвала'),
                 ('spec_place', 'SPEC_PLACE', '`specs/` в репозитории, где живёт поведение'),
+                ('autotest_repos', 'AUTOTEST_REPOS', 'нет'),
                 ('stand_rule', 'STAND_RULE', 'не описано: на стенд агенты сами не выкладывают, пробуют у себя'),
                 ('work_ends', 'WORK_ENDS', 'человек. Агенты передают ему проверенное изменение'))
 MERGE_BY = {'agents': 'агенты сами, когда reviewer и tester приняли, а автоматическая проверка проекта, если она есть, зелёная или падает ровно на том, на чём падает и без изменения', 'human': 'человек. Агенты передают ему проверенное изменение'}
@@ -124,6 +125,12 @@ def repo_path(f):
 
 
 BASE_FILES = {repo_path(f): f for f in ITEMS['base']['files']}
+STUBS = {repo_path(f) for i in ALL_ITEMS if i.get('generated') for f in i['files']} & set(BASE_FILES)   # заготовки, которые заполняет элемент проекта
+
+
+def base_names():
+    """{'agents': […], 'skills': […]} базового цикла."""
+    return {k: sorted({p.split('/')[1] for p in BASE_FILES if p.startswith(k + '/')}) for k in ('agents', 'skills')}
 
 
 def base_text(path):
@@ -189,6 +196,11 @@ def dropped_skills():
     return {i['name'] for i in skills if s.get(i['id'], {}).get('state') == 'skipped'} - {i['name'] for i in skills if installed(s.get(i['id'], {}))}
 
 
+def given(agent, done):
+    """Навыки, которые дописали этому агенту уже стоящие элементы."""
+    return [i['name'] for i in ALL_ITEMS if agent in (i.get('agents') or []) and installed(done.get(i['id'], {}))]
+
+
 def compare(g, item, ref=None):
     """[(путь, 'new'|'same'|'stub'|'differs', старое, новое)] — относительно ветки ref (по умолчанию ветка POC).
     stub — в ветке лежит заготовка из base, элемент её заполняет."""
@@ -198,15 +210,17 @@ def compare(g, item, ref=None):
         if old is not None and path.endswith('/role.json'):
             new = merge_role_json(old, new)
         if old is not None and item['id'] == 'base':
-            if path.startswith('skills/'):
+            if path in STUBS:
                 new = old                       # заготовку уже заполнили сведениями проекта: база их не перезаписывает
             elif path.endswith('/agent.json'):
                 merged = with_skills(new, json.loads(old).get('skills') or [])
                 new = old if json.loads(merged) == json.loads(old) else merged
+        if old is None and item['id'] == 'base' and path.endswith('/agent.json'):      # новый агент в уже стоящей базе: навыки подключений и проекта — сразу
+            new = with_skills(new, given(path.split('/')[1], done))
         if item['kind'] == 'agent' and path.endswith('/agent.json'):      # свой агент: навыки, которые ему дописали другие элементы, — не расхождение
             off = dropped_skills()                                        # навык сняли или пропустили — без него агент и должен быть
             if off & set(json.loads(new).get('skills') or []): new = dump({**json.loads(new), 'skills': [x for x in json.loads(new)['skills'] if x not in off]})
-            new = with_skills(new, [i['name'] for i in ALL_ITEMS if item['name'] in (i.get('agents') or []) and installed(done.get(i['id'], {}))])
+            new = with_skills(new, given(item['name'], done))
             order = lambda t: {**json.loads(t), 'skills': sorted(json.loads(t).get('skills') or [])}
             if old is not None and order(old) == order(new): new = old
         kind = 'new' if old is None else 'same' if old == new else 'stub' if old == base_text(path) and item.get('generated') else 'differs'
@@ -425,7 +439,8 @@ def check_merged(g, item, s, is_live):
         bad = [p for p, _, _, _ in leftovers(g, item)]
         print('Файлы в ветке POC «%s»: %s' % (g.branch, 'элемент снят' if not bad else 'ОСТАЛИСЬ: %s' % bad))
     else:
-        bad = [p for p, k, _, _ in compare(g, item) if k != 'same']
+        cmp = compare(g, item); bad = [p for p, k, _, _ in cmp if k != 'same']
+        if not bad: put(item['id'], there=[p for p, _, _, _ in cmp])
         print('Файлы в ветке POC «%s»: %s' % (g.branch, 'на месте' if not bad else 'РАСХОЖДЕНИЕ с пакетом: %s' % bad))
         if bad:
             print('  Что разошлось — `diff %s`. Если изменение откатили в GitLab или от него отказались, верни прежний текст или настройку в пакете (HANDOFF.md, «Откатить изменение»); если правка новая — `open %s`.' % (item['id'], item['id']))
@@ -433,7 +448,7 @@ def check_merged(g, item, s, is_live):
         others = []
         for oid, o in state()['items'].items():
             if oid != item['id'] and oid in ITEMS and o.get('state') in ('merged', 'already') and applicable(ITEMS[oid])[0]:
-                lost = [p for p, k, _, _ in compare(g, ITEMS[oid]) if k == 'new']
+                lost = [p for p, k, _, _ in compare(g, ITEMS[oid]) if k == 'new' and p in (o.get('there') or [])]      # чего не ставили (появилось в новой версии пакета) — не пропажа
                 if lost: others.append('%s: %s' % (oid, ', '.join(lost)))
         if others:
             print('ВНИМАНИЕ: в ветке POC пропали файлы ранее влитых элементов — %s.' % '; '.join(others))
@@ -474,7 +489,7 @@ def cmd_plan(_):
         if not i.get('inline') and i.get('generated') and (not os.path.exists(os.path.join(c.PACK, i['files'][-1])) or 'ЗАПОЛНИ' in open(os.path.join(c.PACK, i['files'][-1]), encoding='utf-8').read()):
             print('%-18s %-10s навык ещё не составлен (шаг 3 мастера)' % (i['id'], st)); continue
         kinds = {k for _, k, _, _ in compare(g, i)}
-        where = 'в ветке уже есть, содержимое другое' if 'differs' in kinds else ('в ветке уже установлено' if kinds == {'same'} else 'новое')
+        where = 'в ветке уже есть, содержимое другое' if 'differs' in kinds or {'same', 'new'} <= kinds else ('в ветке уже установлено' if kinds == {'same'} else 'новое')
         print('%-18s %-10s %s' % (i['id'], st, where))
         print('      зачем: %s' % i['purpose'])
         print('      что изменится: %s' % i['effect'])
@@ -585,7 +600,7 @@ def cmd_open(a):
     cmp_ = compare(g, item)
     if all(k == 'same' for _, k, _, _ in cmp_):
         if cur.get('state') == 'opened': close_mr(g, cur)
-        put(a.id, state='already', prev=None); print('в ветке POC уже установлено — MR не нужен'); return
+        put(a.id, state='already', prev=None, there=[p for p, _, _, _ in compare(g, item)]); print('в ветке POC уже установлено — MR не нужен'); return
     foreign = [p for p, k, _, _ in cmp_ if k == 'differs' and not p.endswith('/role.json')]
     if foreign and not a.replace_confirmed_by and cur.get('state') != 'opened':
         sys.exit('в ветке POC уже есть эти файлы с другим содержимым: %s. Покажи оператору `diff %s` и повтори с '

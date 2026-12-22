@@ -173,7 +173,8 @@ def cmd_list(_):
         addrs = [u.get('alias_url') or u.get('url') for u in use if u.get('instance_id') == i['id']]
         print('  %-24s %-42s %-9s %s%s' % (i['type'], i['name'][:42], i['state'], ', '.join(a for a in addrs if a) or 'адреса для агентов нет',
                                            '   [создано мастером]' if i['id'] in own else ''))
-        print('  %-24s внешняя система: %s; id %s' % ('', up.get(i['id'], 'адрес не показан ядром'), i['id']))
+        print('  %-24s внешняя система: %s; id %s; привязка %s' % ('', up.get(i['id'], 'адрес не показан ядром'), i['id'],
+                                                                 ', '.join(u['binding_id'] for u in use if u.get('instance_id') == i['id'] and u.get('binding_id')) or 'нет'))
     kinds = {i['type'] for i in items}
     print('Хостинг кода: %s. Трекер задач: %s. Каналы общения: %s.' % (
         ', '.join(sorted(k for k in kinds if PURPOSE.get(k, '').startswith('хостинг'))) or 'не подключён',
